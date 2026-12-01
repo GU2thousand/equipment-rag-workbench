@@ -1,0 +1,3 @@
+model,parameter,value,unit
+DEMO-01,rated_power,150,W
+DEMO-01,inspection_interval,120,hours
