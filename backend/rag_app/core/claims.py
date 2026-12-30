@@ -379,7 +379,6 @@ def _sentences(text: str, continues: Callable[[str, str], bool] | None) -> Itera
 
 
 def _parameters(quote: str) -> list[tuple[str, str, str]]:
-    """Keep the full quote only if each physical property has its own value and compatible unit."""
     if _OTHER_DEVICE.search(quote):
         return []
     result = []

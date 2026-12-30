@@ -241,7 +241,6 @@ def _active_on(period: re.Match, day: date) -> bool:
 
 
 def _policy_terms(claims: list[Claim], required: set[str], plan: Plan) -> tuple[list[Claim], set[str]]:
-    """Separate dated rules from conditions that qualify other claims in the same notice."""
     calculation = "calculation" in plan.intents
     applicant = plan.query.applicable_object
     active = []
