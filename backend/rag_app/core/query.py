@@ -220,11 +220,11 @@ def _sources(text: str, catalog: _Sources, entities: _Entities) -> tuple[tuple[s
                     names.append(name)
         return prefix + " "
 
-    rest = re.sub(pattern, capture, text, flags=re.IGNORECASE)
+    text_without_sources = re.sub(pattern, capture, text, flags=re.IGNORECASE)
     entities["ambiguous_source"] = tuple(name for name, choices in ambiguous.items() if choices.isdisjoint(ids))
     entities.update(document_id=_unique(explicit_ids), document_name=_unique(names), document_number=_unique(numbers),
                     document_alias=_unique(nicknames), unmatched_source=_unique(unknown))
-    return _unique(ids), rest
+    return _unique(ids), text_without_sources
 
 
 def _dates(text: str, entities: _Entities) -> tuple[tuple[date, ...], bool]:

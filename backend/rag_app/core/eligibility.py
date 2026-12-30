@@ -226,19 +226,19 @@ def _snapshot(
         and _same_chain(catalog[d.supersedes], d)
     }
     replaced = set(predecessors.values())
-    covered = set()
+    ids_with_live_successor = set()
     if document_ids:
         for latest in predecessors.keys() - replaced:
             if not valid_on(catalog[latest], day):
                 continue
             older = predecessors[latest]
-            while older and older not in covered:
-                covered.add(older)
+            while older and older not in ids_with_live_successor:
+                ids_with_live_successor.add(older)
                 older = predecessors.get(older)
     current, expired = [], []
     for d in catalog.values():
         if document_ids and (
-            d.document_id not in document_ids or d.document_id in covered
+            d.document_id not in document_ids or d.document_id in ids_with_live_successor
         ):
             continue
         if d.document_id not in replaced and valid_on(d, day):
