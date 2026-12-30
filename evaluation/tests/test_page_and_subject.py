@@ -1,0 +1,151 @@
+import pytest
+from rag_app.core.models import Evidence, Locator
+
+from evaluation.civic_scoring import score
+from evaluation.tests.test_civic_scoring import CASE, ROW, RULE, TERM, answered, claim, run
+
+
+def row_grade(printed, subject, *, shown=None, requested=(), domain="civic"):
+    text = ROW.text.replace("首次申请", printed)
+    row = ROW.model_copy(
+        update={
+            "document": ROW.document.model_copy(update={"domain": domain}),
+            "cells": (printed, *ROW.cells[1:]),
+            "text": text,
+            "original_text": text.splitlines()[1],
+        }
+    )
+    term = TERM.model_copy(
+        update={
+            "original_quote": text,
+            "object": subject,
+            "text": TERM.text.replace("首次申请", shown or printed),
+        }
+    )
+    result = run(answered(term), chunks=(row,))
+    plan = result.plan.model_copy(
+        update={
+            "query": result.plan.query.model_copy(update={"domain": domain}),
+            "entities": {"row": requested},
+        }
+    )
+    case = dict(
+        CASE,
+        gold_answer_points=["5工作日"],
+        required_evidence_groups=[
+            {"any_of": [{"document_id": row.document.document_id, "quote": row.original_text}]}
+        ],
+    )
+    return score(case, result.model_copy(update={"plan": plan}), chunks={row.chunk_id: row})
+
+
+@pytest.mark.parametrize(
+    ("printed", "subject"),
+    [
+        ("首次申请", "首次申请"),
+        ("首办", "首次申请"),
+        ("初次申请", "首次申请"),
+        ("第一次申请", "首次申请"),
+        ("变更信息", "信息变更"),
+        ("办理续期", "续期"),
+    ],
+)
+def test_civic_claim_keeps_the_printed_subject_and_canonical_key(printed, subject):
+    row = row_grade(printed, subject, requested=(subject,))
+    assert row["correct"]
+    assert row["metrics"]["citation_support"]["value"] == row["metrics"]["fact_recall"]["value"] == 1
+
+
+@pytest.mark.parametrize(
+    ("subject", "changes"),
+    [
+        ("信息变更", {}),
+        ("首办", {}),
+        ("首次申请", {"shown": "初次申请"}),
+        ("首次申请", {"shown": "首次申请"}),
+        ("首次申请", {"requested": ("信息变更",)}),
+        ("首次申请", {"domain": "equipment"}),
+    ],
+)
+def test_aliases_do_not_authorize_another_subject_or_rewritten_display(subject, changes):
+    checks = row_grade("首办", subject, **changes)["checks"]
+    assert checks["context"] == [True]
+    assert checks["supported"] == 0 and checks["bindings"] == 1
+    assert checks["facts"] == checks["citations"] == [False]
+
+
+def location_grade(field, projection, *, page=None, exception=None):
+    def at(number):
+        return Locator(table_id="t", **{field: number})
+
+    note = RULE.model_copy(
+        update={"locator": at(2), "text": "注：" + RULE.text, "original_text": "注：" + RULE.text}
+    )
+    header, original = ROW.text.splitlines()
+    row = ROW.model_copy(
+        update={
+            "locator": at(1),
+            "text": ROW.text + "\n" + note.text,
+            "original_text": original,
+            "footnotes": (note.text,),
+        }
+    )
+    label = ROW.model_copy(
+        update={
+            "chunk_id": "header",
+            "block_id": "header",
+            "cells": (),
+            "text": header,
+            "original_text": header,
+            "locator": at(1),
+        }
+    )
+    members = (row, label, note)
+    if projection == "direct":
+        context = None
+    else:
+        if projection == "inline":
+            members = (row, note)
+        text = "\n".join(c.text for c in members) if projection == "expanded" else row.text
+        context = (Evidence(chunk=row, members=members, text=text, citation_id="c1"),)
+    term = TERM.model_copy(update={"locator": row.locator})
+    exception_claim = claim(note, "c3" if context is None else "c1", attribute="例外")
+    result = run(answered(term, exception_claim), chunks=members, context=context)
+    plan = result.plan.model_copy(
+        update={
+            "query": result.plan.query.model_copy(update={field: page}),
+            "required": ("办理时限", "例外"),
+            "entities": {"exception_" + field: (str(exception),)} if exception else {},
+        }
+    )
+    case = dict(
+        CASE,
+        required_evidence_groups=[
+            {"any_of": [{"document_id": row.document.document_id, "quote": quote, field: position}]}
+            for quote, position in ((original, 1), (note.text, 2))
+        ],
+    )
+    return score(case, result.model_copy(update={"plan": plan}), chunks={c.chunk_id: c for c in members})
+
+
+@pytest.mark.parametrize("field", ["page_number", "slide_number"])
+@pytest.mark.parametrize("projection", ["direct", "expanded", "inline", "compact"])
+@pytest.mark.parametrize(
+    ("scope", "supported"),
+    [
+        ({}, [True, True]),
+        ({"exception": 2}, [True, True]),
+        ({"exception": 1}, [True, False]),
+        ({"page": 1}, [True, False]),
+        ({"page": 2}, [False, True]),
+        ({"page": 3}, [False, False]),
+    ],
+)
+def test_each_projection_keeps_only_allowed_physical_members(field, projection, scope, supported):
+    scored = location_grade(field, projection, **scope)
+    assert scored["correct"] is all(supported)
+    for check in ("context", "citations", "facts"):
+        assert scored["checks"][check] == supported
+    for name in ("context_recall", "citation_completeness", "citation_support", "fact_recall"):
+        metric = scored["metrics"][name]
+        assert (metric["numerator"], metric["denominator"]) == (sum(supported), 2)
