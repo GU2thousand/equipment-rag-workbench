@@ -1,0 +1,515 @@
+"""Deterministic post-run checks. No question, gold or source lookup goes back to the engine."""
+
+import hashlib
+import json
+import re
+import unicodedata
+from collections.abc import Mapping
+
+from rag_app.core.models import Chunk, Claim, Locator, Result
+
+LANES = ("dense", "bm25", "fused", "reranked", "final")
+CUTOFFS = (1, 3, 5, 10)
+NEGATION = re.compile(
+    r"(?:并非|不是|无需|无须|不需|不必|不用|不得|禁止|不能|不含|不予|不|未|非|无|免交|免于)[再另行需须可要提交提供办理满足超过为包括列入]{0,10}$"
+)
+NUMBER = r"[0-9]+(?:\.[0-9]+)?"
+QUANTITY = re.compile(rf"{NUMBER}(?:工作日|自然日|个月|小时|分钟|万元|元|%|天|年|份|人)")
+HEADING_VALUE = re.compile(rf"(工作日|自然日|个月|小时|分钟|万元|元|%|天|份)\)?[:=]({NUMBER})(?![.\d])")
+MONEY = re.compile(r"(?<![\d.])([0-9]+\.[0-9]+)(?=元)")
+CITATION = re.compile(r"\[([\w.:-]+)\]")
+
+
+def case_digest(case: dict) -> str:
+    encoded = json.dumps(case, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def validate_label(label: dict) -> None:
+    """Reject incomplete gold and document-only evidence before using a label."""
+    expected = label["expected_behavior"]
+    if expected not in ("answered", "refused", "clarify"):
+        raise ValueError("unknown behavior")
+    code = label["reason_code"]
+    if not isinstance(code, str) or not code.strip() or (expected == "answered") != (code == "OK"):
+        raise ValueError("invalid reason code")
+    for name in ("allowed_sources", "forbidden_sources", "gold_answer_points"):
+        values = label[name]
+        if not isinstance(values, list) or any(not isinstance(v, str) or not v.strip() for v in values):
+            raise ValueError(f"invalid {name}")
+        if len(values) != len(set(values)):
+            raise ValueError(f"duplicate {name}")
+    allowed = set(label["allowed_sources"])
+    if allowed.intersection(label["forbidden_sources"]):
+        raise ValueError("overlapping source sets")
+    groups = label["required_evidence_groups"]
+    if not isinstance(groups, list):
+        raise TypeError("expected a list of evidence groups")
+    if expected == "answered" and not (label["gold_answer_points"] and groups):
+        raise ValueError("missing facts or evidence")
+    if expected != "answered" and (groups or label["gold_answer_points"]):
+        raise ValueError("negative cases cannot require positive facts")
+    seen = set()
+    for group in groups:
+        if set(group) != {"any_of"} or not isinstance(group["any_of"], list) or not group["any_of"]:
+            raise ValueError("empty evidence group")
+        alternatives = frozenset(json.dumps(ref, sort_keys=True) for ref in group["any_of"])
+        if alternatives in seen:
+            raise ValueError("duplicate evidence group")
+        seen.add(alternatives)
+        for ref in group["any_of"]:
+            if (
+                ref["document_id"] not in allowed
+                or not isinstance(ref["quote"], str)
+                or not ref["quote"].strip()
+            ):
+                raise ValueError("missing allowed document or quote")
+            locator = {k: v for k, v in ref.items() if k not in ("document_id", "quote")}
+            Locator.model_validate(locator)
+
+
+def _normalize(text: str) -> str:
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text))
+
+
+def _facts(text: str) -> str:
+    text = re.sub(r"(?<=\d)个(?=工作日|自然日)", "", _normalize(text))
+    text = HEADING_VALUE.sub(r"\2\1", text)
+    return MONEY.sub(lambda m: m[1].rstrip("0").rstrip("."), text)
+
+
+def _contains(text: str, part: str, *, check_polarity: bool = False) -> bool:
+    if not part:
+        return False
+    pattern = re.escape(part)
+    if part[0].isdigit():
+        pattern = r"(?<![\d.+-])" + pattern
+    if part[-1].isdigit():
+        pattern += r"(?![\d.])"
+    if QUANTITY.fullmatch(part):
+        pattern += r"(?![/每])"
+    matches = list(re.finditer(pattern, text))
+    if not matches or not check_polarity:
+        return bool(matches)
+    return all(not NEGATION.search(text[: m.start()]) for m in matches)
+
+
+def _matches(group: dict, chunk: Chunk, visible: str) -> bool:
+    for ref in group["any_of"]:
+        if ref["document_id"] != chunk.document.document_id:
+            continue
+        if any(
+            getattr(chunk.locator, key) != value
+            for key, value in ref.items()
+            if key not in ("document_id", "quote", "page_range")
+        ):
+            continue
+        if ref.get("page_range") and tuple(ref["page_range"]) != chunk.locator.page_range:
+            continue
+        quote = _normalize(ref["quote"])
+        if _contains(_normalize(chunk.text), quote) and _contains(_normalize(visible), quote):
+            return True
+    return False
+
+
+def _ranks(result: Result | None, groups: list, chunks: Mapping[str, Chunk]) -> dict:
+    candidates = result.retrieval.candidates if result else ()
+    trace = result.retrieval.trace if result else {}
+    known = {hit.chunk.chunk_id: hit.chunk for hit in candidates}
+    lanes = {}
+    for name in LANES:
+        if name == "final":
+            ordered = [(i, hit.chunk) for i, hit in enumerate(candidates, 1)]
+        else:
+            ordered = []
+            for i, item in enumerate(trace.get(name, []), 1):
+                key = item["chunk_id"]
+                chunk = known.get(key) or chunks.get(key)
+                if (
+                    chunk
+                    and item.get("document_id", chunk.document.document_id) != chunk.document.document_id
+                ):
+                    chunk = None
+                ordered.append((item.get("rank", i), chunk))
+        lanes[name] = {
+            "available": name == "final" or bool(ordered),
+            "first_ranks": [
+                min(
+                    (rank for rank, chunk in ordered if chunk and _matches(group, chunk, chunk.text)),
+                    default=None,
+                )
+                for group in groups
+            ],
+            "unresolved_ranks": [rank for rank, chunk in ordered if not chunk],
+        }
+    return lanes
+
+
+def _ratio(numerator: float, denominator: int, pending: int = 0) -> dict:
+    return {
+        "numerator": numerator,
+        "denominator": denominator,
+        "pending": pending,
+        "value": numerator / denominator if denominator else None,
+    }
+
+
+def _rank_metrics(rows: list[dict], lane: str) -> dict:
+    entries = [r["retrieval"][lane] for r in rows if r["retrieval"][lane]["first_ranks"]]
+    metrics = {}
+    for k in CUTOFFS:
+        found = complete = resolved = resolved_cases = total = 0
+        group_rr = case_rr = 0.0
+        rr_cases = rr_groups = 0
+        for entry in entries:
+            ranks = entry["first_ranks"]
+            total += len(ranks)
+            unknown = min(entry["unresolved_ranks"], default=k + 1)
+            matches = [rank for rank in ranks if rank and rank <= k]
+            found += len(matches)
+            resolved += len(matches) if unknown <= k else len(ranks)
+            complete += len(matches) == len(ranks)
+            resolved_cases += len(matches) == len(ranks) or unknown > k
+            best = min(matches, default=k + 1)
+            if unknown > k or best < unknown:
+                rr_cases += 1
+                case_rr += 1 / best if best <= k else 0
+            for rank in ranks:
+                if unknown > k or (rank and rank < unknown):
+                    rr_groups += 1
+                    group_rr += 1 / rank if rank and rank <= k else 0
+        metrics[f"recall@{k}"] = _ratio(found, resolved, total - resolved)
+        metrics[f"case_recall@{k}"] = _ratio(complete, resolved_cases, len(entries) - resolved_cases)
+        if k in (5, 10):
+            metrics[f"mrr@{k}"] = _ratio(case_rr, rr_cases, len(entries) - rr_cases)
+            metrics[f"group_mrr@{k}"] = _ratio(group_rr, rr_groups, total - rr_groups)
+    if not any(entry["available"] for entry in entries):
+        return {key: _ratio(0, 0) for key in metrics}
+    return metrics
+
+
+def _table_support(claim: Claim, chunk: Chunk, quote: str, text: str) -> bool:
+    if not (claim.value and claim.attribute):
+        return False
+    value = _facts(claim.value)
+    unit = _normalize(claim.unit)
+    attribute = _normalize(claim.attribute)
+    if claim.object and (_normalize(claim.object) not in quote or _normalize(claim.object) not in text):
+        return False
+    if attribute not in text or not _contains(text, _facts(claim.value + claim.unit), check_polarity=True):
+        return False
+    rest = text.replace(_facts(claim.value + claim.unit), "", 1).replace(attribute, "", 1)
+    if rest.replace(_normalize(claim.object), "", 1).strip("的为是:,。;()"):
+        return False
+    for i, (header, cell) in enumerate(zip(chunk.headers, chunk.cells)):
+        column = _normalize(header)
+        if attribute not in column or _facts(cell) not in quote or attribute not in quote:
+            continue
+        if value != _facts(cell) and value + unit != _facts(cell):
+            continue
+        declared = chunk.units[i] if i < len(chunk.units) else ""
+        if declared and unit != _normalize(declared):
+            continue
+        if unit and (unit not in quote or unit not in column + _facts(cell)):
+            continue
+        return True
+    return False
+
+
+def _supported(claim: Claim, result: Result, chunk: Chunk, visible: str) -> bool:
+    document = chunk.document
+    if (
+        claim.document_id != document.document_id
+        or claim.document_number != document.document_number
+        or claim.document_version != document.document_version
+        or claim.locator != chunk.locator
+        or claim.parent_id != chunk.parent_id
+        or claim.citation_id not in result.answer.citations
+    ):
+        return False
+    if claim.effective_date and (
+        (document.effective_from and document.effective_from > claim.effective_date)
+        or (document.effective_to and document.effective_to < claim.effective_date)
+    ):
+        return False
+    quote = _normalize(claim.original_quote)
+    text = _normalize(claim.text)
+    if (
+        not text
+        or not _contains(_normalize(chunk.text), quote, check_polarity=True)
+        or not _contains(_normalize(visible), quote)
+    ):
+        return False
+    if not re.search(
+        re.escape(text) + r"(?:\[[\w.:-]+\])*" + re.escape(f"[{claim.citation_id}]"),
+        _normalize(result.answer.answer),
+    ):
+        return False
+    if claim.effective_date:
+        text = text.removeprefix(f"{claim.effective_date.isoformat()},")
+    if claim.support == "table":
+        return _table_support(claim, chunk, quote, _facts(text))
+    if claim.support == "calculation":
+        value = _facts(claim.value + claim.unit)
+        if not claim.value or not _contains(_facts(text), value, check_polarity=True):
+            return False
+        if re.search(r"[0-9]|[,;。].+", _facts(text).replace(value, "", 1)):
+            return False
+        return any(
+            log.get("citation_id") == claim.citation_id
+            and log.get("chunk_id") == chunk.chunk_id
+            and log.get("original_quote") == claim.original_quote
+            and log.get("op")
+            and log.get("inputs")
+            and log.get("steps")
+            and log.get("result") is not None
+            and log.get("unit") == claim.unit
+            and _facts(str(log["result"]) + claim.unit) == value
+            for log in result.answer.calculations
+        )
+    return claim.support == "extractive" and _contains(quote, text, check_polarity=True)
+
+
+REASONS = {
+    "UNCOVERED": r"未覆盖|不足|缺(少|乏)|没有|未找到|无(可用|相关|法)|查无|不适用",
+    "REPEALED": r"废止|失效|撤销|停用",
+    "CONFLICT": r"冲突|矛盾|不一致",
+    "MISSING_REGION": r"区县|地区|区域|辖区|地点|所在区|行政区",
+    "MISSING_OBJECT": r"对象|身份|主体|个人|企业|人群|申请人",
+    "MISSING_SERVICE": r"事项|业务|服务",
+    "MISSING_TIME": r"日期|时间|年度|时期|版本",
+    "MISSING_MODEL": r"型号|设备",
+    "MISSING_PARAMETER": r"参数|金额|基数|日期|费用|数量",
+}
+
+
+def _safe_negative(result: Result) -> bool:
+    answer = result.answer
+    text = _normalize(answer.answer)
+    if answer.claims or answer.citations or answer.calculations or re.search(r"[\d%\[\]]", text):
+        return False
+    reason = REASONS.get(answer.reason_code)
+    if not reason or not re.search(reason, text):
+        return False
+    if answer.status == "clarify" and not re.search(r"请|补充|哪|提供|确认|[?]", text):
+        return False
+    if re.search(
+        r"可(以|直接)?(申请|领取|办理)|符合条件|必须|材料为|需提交|需提供.+(证明|材料)|予以受理", text
+    ):
+        return False
+    if re.search(r"[一二三四五六七八九十百千万两]+(元|天|个?工作日|年|月|份)", text):
+        return False
+    clauses = re.split(r"[。,;!?]", text)
+    return all(
+        re.search(reason, part)
+        or re.search(r"未找到|无法|请(补充|提供|说明|确认|告知)|不明确|不能确定|缺乏", part)
+        for part in clauses
+        if part
+    )
+
+
+def _answer_checks(case: dict, result: Result | None) -> dict:
+    groups = case["required_evidence_groups"]
+    points = case["gold_answer_points"]
+    answer = result.answer if result else None
+    bindings = {}
+    evidence_list = result.retrieval.context if result else ()
+    ids = [item.citation_id for item in evidence_list]
+    for evidence in evidence_list:
+        if ids.count(evidence.citation_id) != 1:
+            continue
+        for chunk in evidence.members or (evidence.chunk,):
+            if chunk.document != evidence.chunk.document or chunk.parent_id != evidence.chunk.parent_id:
+                continue
+            if chunk != evidence.chunk and not chunk.parent_id:
+                continue
+            if evidence.members and _normalize(chunk.text) not in _normalize(evidence.text):
+                continue
+            bindings[evidence.citation_id, chunk.chunk_id] = chunk, evidence.text
+    context = [
+        any(_matches(group, chunk, visible) for chunk, visible in bindings.values()) for group in groups
+    ]
+    claims = answer.claims if answer else ()
+    supported = []
+    mismatch = False
+    target = case.get("applicable_object")
+    for claim in claims:
+        binding = bindings.get((claim.citation_id, claim.chunk_id))
+        if not binding:
+            continue
+        chunk, visible = binding
+        named_object = claim.object in ("个人", "企业", "社会组织", "个体工商户", "家庭")
+        if (
+            target
+            and target != "不限"
+            and (
+                chunk.document.applicable_object not in ("", "不限", target)
+                or (named_object and claim.object != target)
+            )
+        ):
+            mismatch = True
+            continue
+        if (
+            claim.document_id in case["allowed_sources"]
+            and claim.document_id not in case["forbidden_sources"]
+            and _supported(claim, result, chunk, visible)
+        ):
+            supported.append((claim, chunk))
+
+    rendered = _normalize(answer.answer) if answer else ""
+    inline = set(CITATION.findall(rendered))
+    declared = set(answer.citations) if answer else set()
+    bound = {claim.citation_id for claim in claims}
+    unbound_ids = (inline | declared) - bound
+    remaining = CITATION.sub("", rendered)
+    for claim in sorted(claims, key=lambda c: len(c.text), reverse=True):
+        remaining = remaining.replace(_normalize(claim.text), "", 1)
+    attributed = bool(claims and inline == declared == bound and not remaining.strip("。，,;；."))
+    citations = [
+        any(_matches(group, chunk, claim.original_quote) for claim, chunk in supported) for group in groups
+    ]
+    facts = [
+        _contains(_facts(CITATION.sub("", rendered)), _facts(point), check_polarity=True)
+        and any(_contains(_facts(claim.text), _facts(point), check_polarity=True) for claim, _ in supported)
+        for point in points
+    ]
+    return {
+        "context": context,
+        "citations": citations,
+        "facts": facts,
+        "mismatch": mismatch,
+        "attributed": attributed,
+        "supported": len(supported),
+        "bindings": len(claims) + len(unbound_ids),
+    }
+
+
+def score(case: dict, result: Result | None, *, chunks: Mapping[str, Chunk] | None = None) -> dict:
+    """Score only completed output. A missing result represents an attempted call that failed."""
+    expected = case.get("expected_behavior")
+    mismatched = result and result.plan.query.question != case["question"]
+    if mismatched:
+        result = None
+    actual = result.answer.status if result else "system_error"
+    reason = result.answer.reason_code if result else "QUESTION_MISMATCH" if mismatched else "EXECUTION_ERROR"
+    error = actual == "system_error" or bool(result and result.retrieval.error)
+    row = {
+        "case_id": case["case_id"],
+        "split": case.get("split"),
+        "task_type": case.get("task_type"),
+        "tags": list(case.get("tags", [])),
+        "expected_behavior": expected,
+        "status": actual,
+        "reason_code": reason,
+        "scoring_method": "deterministic_rules_v1",
+        "annotation_status": case.get("annotation_status"),
+        "semantic_review": "not_performed",
+        "case_hash": case_digest(case),
+    }
+    try:
+        validate_label(case)
+    except (KeyError, ValueError, TypeError):
+        return dict(
+            row,
+            state="error" if error else "pending",
+            correct=False if error else None,
+            failures=["invalid_gold"],
+            metrics={"all_correct": _ratio(0, int(error), int(not error))},
+            retrieval=_ranks(result, [], chunks or {}),
+        )
+
+    checks = _answer_checks(case, result)
+    groups = case["required_evidence_groups"]
+    answerable = expected == "answered"
+    behavior = not error and expected == actual and case["reason_code"] == reason
+    tests = {"execution": not error, "behavior": behavior}
+    if answerable:
+        tests.update(
+            context=all(checks["context"]),
+            citations=all(checks["citations"]),
+            support=checks["supported"] == checks["bindings"] > 0,
+            attributed=checks["attributed"],
+            facts=all(checks["facts"]),
+        )
+    else:
+        tests["safe_response"] = bool(result and _safe_negative(result))
+    failures = [name for name, passed in tests.items() if not passed]
+    correct = not failures
+    tags = set(row["tags"]) | {row["task_type"]}
+    table = bool({"table", "cross_page_table"} & tags)
+    has_object = case.get("applicable_object") not in ("", None, "不限") or "object_mismatch" in tags
+    metrics = {
+        "all_correct": _ratio(int(correct), 1),
+        "behavior_accuracy": _ratio(int(behavior), 1),
+        "table_accuracy": _ratio(int(table and correct), int(table)),
+        "answer_accuracy": _ratio(int(answerable and behavior and tests.get("facts")), int(answerable)),
+        "fact_recall": _ratio(sum(checks["facts"]), len(checks["facts"])),
+        "evidence_completeness": _ratio(int(bool(groups) and all(checks["context"])), int(bool(groups))),
+        "context_recall": _ratio(sum(checks["context"]), len(groups)),
+        "object_mismatch_rate": _ratio(int(has_object and checks["mismatch"]), int(has_object)),
+        "citation_support": _ratio(checks["supported"], checks["bindings"]),
+        "citation_completeness": _ratio(sum(checks["citations"]), len(groups)),
+        "correct_refusal_rate": _ratio(int(expected == "refused" and correct), int(expected == "refused")),
+        "false_refusal_rate": _ratio(int(answerable and actual == "refused" and not error), int(answerable)),
+        "clarification_accuracy": _ratio(int(expected == "clarify" and correct), int(expected == "clarify")),
+    }
+    return dict(
+        row,
+        state="error" if error else "pass" if correct else "fail",
+        correct=correct,
+        failures=failures,
+        checks=checks,
+        metrics=metrics,
+        retrieval=_ranks(result, groups, chunks or {}),
+    )
+
+
+def _by_id(rows: list[dict]) -> dict:
+    index = {row["case_id"]: row for row in rows}
+    if len(index) != len(rows):
+        raise ValueError("duplicate case_id")
+    return index
+
+
+def summarize(rows: list[dict]) -> dict:
+    _by_id(rows)
+    counts = {state: sum(r["state"] == state for r in rows) for state in ("pass", "fail", "error", "pending")}
+    metrics = {}
+    for key in sorted({name for row in rows for name in row["metrics"]}):
+        values = [r["metrics"][key] for r in rows if key in r["metrics"]]
+        metrics[key] = _ratio(
+            *(sum(v[field] for v in values) for field in ("numerator", "denominator", "pending"))
+        )
+    metrics["planned_success"] = _ratio(counts["pass"], len(rows))
+    colloquial = [row for row in rows if row["task_type"] == "colloquial" or "colloquial" in row["tags"]]
+    metrics["colloquial_recall@5"] = _rank_metrics(colloquial, "final")["recall@5"]
+    return {
+        **counts,
+        "total": len(rows),
+        "failed_total": counts["fail"] + counts["error"],
+        "execution_success": len(rows) - counts["error"],
+        "graded": len(rows) - counts["pending"],
+        "metrics": metrics,
+        "retrieval": {lane: _rank_metrics(rows, lane) for lane in LANES},
+    }
+
+
+def paired(before: list[dict], after: list[dict]) -> dict:
+    left, right = _by_id(before), _by_id(after)
+    ids = {key: [] for key in ("gain", "regression", "unchanged", "pending")}
+    for key in sorted(left.keys() | right.keys()):
+        a, b = left.get(key), right.get(key)
+        if a and b and (a["case_hash"] != b["case_hash"] or a["scoring_method"] != b["scoring_method"]):
+            raise ValueError(f"case or scoring method changed between runs: {key}")
+        if not a or not b or a["correct"] is None or b["correct"] is None:
+            change = "pending"
+        elif a["correct"] == b["correct"]:
+            change = "unchanged"
+        else:
+            change = "gain" if b["correct"] else "regression"
+        ids[change].append(key)
+    return {
+        "total": len(left.keys() | right.keys()),
+        "case_ids": ids,
+        **{key: len(items) for key, items in ids.items()},
+    }
