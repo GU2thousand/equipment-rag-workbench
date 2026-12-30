@@ -254,12 +254,12 @@ class SearchIndex:
         groups = defaultdict(list)
         for key in preferred or ids:
             for facet in sorted(facets(self._chunks[key], plan, self._bm25.body[key])):
-                if facet[0] == "model" or options.selection == "coverage":
+                if facet.kind == "model" or options.selection == "coverage":
                     groups[facet].append(key)
-        for (kind, _), keys in groups.items():
+        for facet, keys in groups.items():
             group = tuple(keys)
             if group not in used:
-                scopes.append((kind, group))
+                scopes.append((facet.kind, group))
                 used.add(group)
         return scopes
 

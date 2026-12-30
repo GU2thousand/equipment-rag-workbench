@@ -62,6 +62,7 @@ def _scope(
             "document_id": {d.document_id for d in named},
             "document_number": {d.document_number for d in named},
             "document_name": {name for d in named for name in (d.title, d.filename)},
+            "document_alias": {alias for d in named for alias in d.aliases},
         }
         if not named or any(not values.issuperset(plan.entities.get(key, ())) for key, values in available.items()):
             return (), None

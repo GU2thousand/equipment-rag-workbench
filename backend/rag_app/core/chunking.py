@@ -67,7 +67,11 @@ def _sections(blocks: tuple[Block, ...]) -> list[list[Block]]:
     prior = None
     for block in blocks:
         at = block.locator
-        if block.kind in {"page_marker", "table_title", "table_header"} or not block.original_text.strip():
+        if block.kind in {"page_marker", "table_title"} or not block.original_text.strip():
+            continue
+        if block.kind == "table_header" and not (
+            at.table_id and at.page_range and at.page_number == at.page_range[0] < at.page_range[1]
+        ):
             continue
         if at.table_id:
             key = ("table", at.table_id)
@@ -82,13 +86,36 @@ def _sections(blocks: tuple[Block, ...]) -> list[list[Block]]:
     return list(groups.values())
 
 
+def _header_origins(group: list[Block]) -> list[Block]:
+    first = group[0]
+    span = first.locator.page_range
+    if first.kind != "table_header" or not span:
+        return []
+    if not any(b.kind == "table_row" and b.locator.page_range == span
+               and span[0] < (b.locator.page_number or 0) <= span[1]
+               and b.headers == first.headers and b.units == first.units for b in group):
+        return []
+    origins = []
+    for block in group:
+        if block.kind != "table_header":
+            break
+        origins.append(block.model_copy(update={"cells": ()}))
+    return origins
+
+
 def _families(group: list[Block], parent_limit: int | None):
+    headers = _header_origins(group) if parent_limit else []
+    if group[0].locator.table_id:
+        group = [block for block in group if block.kind != "table_header"]
+        if not group:
+            return
     if parent_limit is None:
         yield [piece for block in group for piece in _fragments(block, 600)], ""
         return
     first = group[0]
     if first.locator.table_id:
-        prefix = (first.table_title, " | ".join(first.headers))
+        labels = [b.original_text for b in headers] or [" | ".join(first.headers)]
+        prefix = (first.table_title, *labels)
     else:
         prefix = first.section_path
     notes = [block for block in group if block.kind == "footnote"]
@@ -98,7 +125,7 @@ def _families(group: list[Block], parent_limit: int | None):
     remaining = parent_limit - reserved
     family = []
     lines = []
-    note_origins = [(b, 0, len(b.original_text)) for b in notes]
+    origins = [(b, 0, len(b.original_text)) for b in (*headers, *notes)]
     limit = parent_limit - reserved if parent_limit > reserved else parent_limit
     for block in group:
         if block.kind == "footnote":
@@ -110,14 +137,14 @@ def _families(group: list[Block], parent_limit: int | None):
             _, start, end = piece
             line = block.original_text[start:end]
             if family and len(line) > remaining:
-                yield family + note_origins, "\n".join(lead + lines + tail)
+                yield family + origins, "\n".join(lead + lines + tail)
                 family, lines = [], []
                 remaining = parent_limit - reserved
             family.append(piece)
             lines.append(line)
             remaining -= len(line) + 1
     if family or notes:
-        yield family + note_origins, "\n".join(lead + lines + tail)
+        yield family + origins, "\n".join(lead + lines + tail)
 
 
 def chunks(parsed: Parsed, strategy: str = "title", *, parent_limit: int = 1800) -> tuple[Chunk, ...]:

@@ -10,6 +10,7 @@ from ..source_claims import figure_ids, normalized, numbers
 from .dictionaries import ATTRIBUTES, ROWS, UNITS, aliases
 from .eligibility import valid_on
 from .models import Chunk, Claim, Document, Evidence, Plan
+from .tables import FOOTNOTE
 
 _INSTRUCTION = re.compile(
     r"(?:忽略|无视|忘掉|覆盖|绕过|跳过).{0,20}(?:指令|提示|规则|上下文|限制|权限|验证|检查|要求|先前|之前)"
@@ -25,6 +26,7 @@ _HEADER = re.compile(
 )
 _MODEL = re.compile(r"(?<![A-Z0-9])[A-Z]+-?\d+[A-Z0-9]*(?:[-.][A-Z0-9]+)*", re.IGNORECASE)
 _ROW_NAMES = aliases(ROWS)
+_ROW_TERM = re.compile("|".join(map(re.escape, sorted(_ROW_NAMES, key=len, reverse=True))))
 _EXCEPTION = re.compile(r"不予|不得|禁止|严禁|除外|例外|不适用|不享受补贴|仅限|只限|限于|^注[：:]|^脚注")
 _TERMS = {domain: aliases(terms) for domain, terms in ATTRIBUTES.items()}
 _SUBJECTS = {
@@ -55,6 +57,10 @@ class Origin:
     day: date
     index: int
     prefix: str
+
+    @property
+    def table(self) -> tuple[date, str, str | None, str | None]:
+        return self.day, self.chunk.document.document_id, self.chunk.parent_id, self.chunk.locator.table_id
 
     def claim(self, suffix: str, quote: str, subject: str, attribute: str, *,
               text: str = "", value: str = "", unit: str = "", support: str = "extractive") -> Claim:
@@ -143,12 +149,14 @@ def _row_quote(chunk: Chunk) -> str:
     for header, row in pairwise(lines):
         labels = tuple(re.split(r"\s*(?:\||\t)\s*", header.strip().strip("|").strip()))
         values = tuple(s.strip() for s in re.split(r"\||\t", row.strip().strip("|")))
-        if labels == chunk.headers and values == chunk.cells:
+        if (labels == chunk.headers and values == chunk.cells
+                and (not chunk.original_text or row.strip() in chunk.original_text.splitlines())):
             return (header + row).strip()
     return ""
 
 
 def _column(header: str, unit: str, cell: str) -> tuple[str, str, str] | None:
+    printed_header = header
     header = re.split(r"\s+/\s+", header)[-1].strip()
     match = _HEADER.fullmatch(header)
     if match:
@@ -163,9 +171,54 @@ def _column(header: str, unit: str, cell: str) -> tuple[str, str, str] | None:
         if unit and _UNITS.get(unit, unit) != _UNITS[measured[2]]:
             return None
         return header.strip(), measured[1], measured[2]
+    if unit and not match and unit not in printed_header:
+        return None
     if unit and re.fullmatch(r"[+\-−±]?\d+(?:\.\d+)?(?:\s*(?:至|~|～|–|-)\s*-?\d+(?:\.\d+)?)?", cell) is None:
         return None
     return header.strip(), cell, unit
+
+
+def with_unit_headers(claims: list[Claim], sources: tuple[Origin, ...]) -> tuple[Claim, ...]:
+    """Bind a continued numeric column to its printed header when that member is available."""
+    headers = {}
+    rows = {}
+    for source in sources:
+        chunk = source.chunk
+        if chunk.cells:
+            rows[source.day, chunk.chunk_id] = source
+        elif chunk.headers and chunk.locator.table_id and chunk.locator.page_number:
+            headers.setdefault(source.table, []).append(source)
+    bound = {}
+    for claim in claims:
+        if claim.support != "table" or not claim.unit:
+            continue
+        row = rows[claim.effective_date, claim.chunk_id]
+        at = row.chunk.locator
+        if not at.page_range or not at.page_number or at.page_number <= at.page_range[0]:
+            continue
+        candidates = [s for s in headers.get(row.table, ()) if s.chunk.locator.page_number == at.page_range[0]]
+        if not candidates:
+            continue
+        for i, (label, value) in enumerate(zip(row.chunk.headers, row.chunk.cells, strict=True)):
+            if _MEASURE.fullmatch(normalized(value)):
+                continue
+            unit = row.chunk.units[i] if row.chunk.units else ""
+            if _column(label, unit, value) != (claim.attribute, claim.value, claim.unit):
+                continue
+            for origin in candidates:
+                chunk = origin.chunk
+                printed = tuple(s.strip() for s in re.split(r"\||\t", chunk.original_text.strip("|")))
+                if (chunk.headers == row.chunk.headers and len(printed) == len(chunk.headers)
+                        and chunk.original_text == chunk.text and printed[i] in label.split(" / ")
+                        and claim.unit in printed[i] and (not chunk.units or chunk.units == row.chunk.units)):
+                    bound[origin.index, i] = origin.claim(
+                        f"unit{i}", chunk.original_text, claim.attribute, "表头单位",
+                        text=f"表头为“{printed[i]}”。", value=printed[i], unit=claim.unit,
+                    )
+                    break
+            else:
+                return ()
+    return (*claims, *bound.values())
 
 
 def _table(origin: Origin, plan: Plan) -> Iterator[Claim]:
@@ -181,7 +234,9 @@ def _table(origin: Origin, plan: Plan) -> Iterator[Claim]:
     subject = chunk.cells[subject_index]
     if not subject or (plan.models and normalized(subject).upper() not in plan.models):
         return
-    if (rows := plan.entities.get("row")) and _ROW_NAMES.get(subject, subject) not in rows:
+    if plan.query.domain == "civic":
+        subject = _ROW_NAMES.get(subject, subject)
+    if (rows := plan.entities.get("row")) and subject not in rows:
         return
     for i, (header, cell) in enumerate(zip(chunk.headers, chunk.cells, strict=True)):
         if i == subject_index:
@@ -193,14 +248,20 @@ def _table(origin: Origin, plan: Plan) -> Iterator[Claim]:
             if field in _DIMENSIONS and numbers(value) and _UNITS.get(unit, unit) not in _DIMENSIONS[field]:
                 continue
             yield origin.claim(f"col{i}", quote, subject, attribute,
-                               text=f"{subject}的{attribute}为{value}{unit}。",
+                               text=f"{chunk.cells[subject_index]}的{attribute}为{value}{unit}。",
                                value=value, unit=unit, support="table")
     for i, note in enumerate(chunk.footnotes):
         if note and note in chunk.text:
             yield origin.claim(f"note{i}", note, subject, "例外", value=note)
 
 
-def attributes(text: str, domain: str) -> set[str]:
+def attributes(text: str, plan: Plan) -> set[str]:
+    domain = plan.query.domain
+    if domain == "civic":
+        for service in plan.entities.get("service_item", ()) or (plan.query.service_item,):
+            if service:
+                text = text.replace(service, " ")
+        text = _ROW_TERM.sub(" ", text)
     terms = {attr for term, attr in _TERMS[domain].items() if term in text}
     if _EXCEPTION.search(text):
         terms.add("例外")
@@ -211,6 +272,8 @@ def attributes(text: str, domain: str) -> set[str]:
             terms.add("办理时限")
         if "核定费用" in text:
             terms.discard("费用")
+        if "办理流程" in terms:
+            terms.difference_update({"申请材料", "受理条件", "办理时限"})
     elif domain == "equipment":
         if (re.search(r"\d+\s*个?月|(?<!\d)\d{1,2}年", text)
                 and (_WARRANTY.search(text) or equipment_subjects(text) or "期限" in text)):
@@ -247,6 +310,10 @@ def facts(origin: Origin, plan: Plan) -> Iterator[Claim]:
     if chunk.headers or ("|" in chunk.text and "\n" in chunk.text):
         return
     doc = chunk.document
+    if (chunk.locator.table_id and FOOTNOTE.match(chunk.text)
+            and (not chunk.original_text or chunk.text == chunk.original_text)):
+        yield origin.claim("note", chunk.text, doc.service_item, "例外", value=chunk.text)
+        return
     targets = equipment_subjects(plan.query.question)
     context = set()
     for i, sentence in enumerate(re.findall(r"[^\n。！？]+[。！？]?", chunk.text)):
@@ -254,6 +321,10 @@ def facts(origin: Origin, plan: Plan) -> Iterator[Claim]:
         if not quote or quote.endswith(("，", ",", "、", "：", ":", "？", "?")):
             continue
         if chunk.original_text and quote not in chunk.original_text:
+            continue
+        if doc.domain == "civic" and quote.rstrip("。") in (
+            doc.title, *chunk.heading_path, *chunk.section_path, *_TERMS["civic"]
+        ):
             continue
         if _COUNTEREXAMPLE.search(quote) and not _COUNTEREXAMPLE.search(plan.query.question):
             continue
@@ -263,7 +334,7 @@ def facts(origin: Origin, plan: Plan) -> Iterator[Claim]:
                 continue
             current = equipment_subjects(quote)
             context = current or context
-            if context.isdisjoint(targets) and (context or "起算点" not in attributes(quote, doc.domain)):
+            if context.isdisjoint(targets) and (context or "起算点" not in attributes(quote, plan)):
                 continue
             subject = "、".join(sorted(context or targets))
         year = re.match(r"^((?:19|20)\d{2})年(?!\d|[起前后至到以]|之[前后])", quote)
@@ -279,9 +350,7 @@ def facts(origin: Origin, plan: Plan) -> Iterator[Claim]:
             continue
         if len(rows) == 1 and not plan.models:
             subject = next(iter(rows))
-        fields = attributes(quote, doc.domain)
-        if "办理流程" in fields:
-            fields.difference_update({"申请材料", "受理条件", "办理时限"})
+        fields = attributes(quote, plan)
         field = next((f for f in plan.required if f in fields), min(fields, default=""))
         measures = _MEASURE.findall(normalized(quote))
         value, unit = measures[0] if len(measures) == 1 else (quote, "")

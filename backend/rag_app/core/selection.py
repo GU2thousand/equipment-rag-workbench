@@ -2,14 +2,23 @@
 
 import re
 from collections import defaultdict
+from collections.abc import Iterator
 from itertools import pairwise
+from typing import NamedTuple
 from unicodedata import normalize
 
-from .dictionaries import EQUIPMENT_ACTIONS, EQUIPMENT_WARNINGS
-from .models import Chunk, Evidence, Hit, Options, Plan, Query
+from .dictionaries import EQUIPMENT_ACTIONS, EQUIPMENT_WARNINGS, ROWS, aliases
+from .models import Chunk, Document, Evidence, Hit, Options, Plan, Query
 from .query import tokenize
+from .tables import FOOTNOTE
 
-Facet = tuple[str, str]
+_ROW_NAMES = aliases(ROWS)
+
+
+class Facet(NamedTuple):
+    kind: str
+    value: str
+    scope: tuple[str, ...] = ()
 
 
 def child_only(chunk: Chunk) -> Chunk:
@@ -38,46 +47,75 @@ def _model_column(chunk: Chunk) -> str | None:
     return None
 
 
+def _table_header(chunk: Chunk) -> bool:
+    return bool(chunk.locator.table_id and chunk.headers and not chunk.cells)
+
+
 def facets(chunk: Chunk, plan: Plan, tokens: frozenset[str] | None = None) -> set[Facet]:
     """Derive requested attributes from printable evidence only."""
     result = set()
     doc_id = chunk.document.document_id
     if doc_id in plan.sources:
-        result.add(("source", doc_id))
+        result.add(Facet("source", doc_id))
     if plan.query.compare_dates:
-        result.add(("version", doc_id))
+        result.add(Facet("version", doc_id))
+    if _table_header(chunk):
+        return result
     if tokens is None:
         tokens = frozenset(tokenize(chunk.text, plan.query.domain))
-    for term in plan.required:
+    scope = (doc_id,) if plan.query.compare_dates else tuple(
+        getattr(chunk.document, key) for key in ("region", "service_item", "applicable_object")
+        if len(plan.entities.get(key, ())) > 1
+    )
+    requested = plan.entities.get("row", ())
+    if requested and chunk.cells:
+        subject = chunk.cells[0].strip()
+        row = _ROW_NAMES.get(subject, subject)
+        if row not in requested:
+            return result
+        rows = (row,)
+    else:
+        rows = tuple(row for row in requested if row.casefold() in tokens)
+    result.update(Facet("row", row, scope) for row in rows)
+    terms = plan.required
+    if not terms and plan.query.domain == "civic" and "condition" in plan.intents:
+        terms = ("例外",)
+    for term in terms:
+        if term == "例外":
+            if any(
+                str(getattr(chunk.locator, field)) not in values
+                for field in ("page_number", "slide_number")
+                if (values := plan.entities.get("exception_" + field))
+            ):
+                continue
+            if not chunk.cells and FOOTNOTE.match(chunk.text):
+                result.add(Facet("footnote", term, scope))
         if term.casefold() in tokens or term in chunk.text:
-            result.add(("attribute", f"{doc_id}/{term}" if plan.query.compare_dates else term))
-    for row in plan.entities.get("row", ()):
-        if row.casefold() in tokens:
-            result.add(("row", row))
+            result.add(Facet("attribute", term, scope))
     if plan.models:
         bound = _model_column(chunk)
         subjects = tokens if bound is None else {bound}
-        result.update(("model", m) for m in plan.models if m.casefold() in subjects)
+        result.update(Facet("model", m, scope) for m in plan.models if m.casefold() in subjects)
     if plan.query.domain == "equipment" and "process" in plan.intents:
-        result.update(("warning", word) for word in tokens.intersection(EQUIPMENT_WARNINGS))
-        result.update(("action", word) for word in tokens.intersection(EQUIPMENT_ACTIONS))
+        result.update(Facet("warning", word, scope) for word in tokens.intersection(EQUIPMENT_WARNINGS))
+        result.update(Facet("action", word, scope) for word in tokens.intersection(EQUIPMENT_ACTIONS))
     if "deadline" in plan.intents:
         if re.search(r"\d\s*个?\s*工作日", chunk.text):
-            result.add(("rule", "duration"))
+            result.add(Facet("rule", "duration", scope))
         if re.search(r"受理(?:当)?日.{0,8}(?:计入|起算|计作)", chunk.text):
-            result.add(("rule", "start"))
-    if "subsidy" in plan.intents:
+            result.add(Facet("rule", "start", scope))
+    if "subsidy" in plan.intents or plan.required == ("补贴",):
         if re.search(r"\d\s*[%％]", chunk.text):
-            result.add(("rule", "rate"))
+            result.add(Facet("rule", "rate", scope))
         if re.search(r"(?:上限|最高|封顶).{0,12}\d\s*元", chunk.text):
-            result.add(("rule", "cap"))
+            result.add(Facet("rule", "cap", scope))
         if "四舍五入" in chunk.text:
-            result.add(("rule", "rounding"))
+            result.add(Facet("rule", "rounding", scope))
     return result
 
 
 def _wrong_model(chunk: Chunk, plan: Plan) -> bool:
-    if not plan.models:
+    if not plan.models or _table_header(chunk):
         return False
     targets = {m.casefold() for m in plan.models}
     bound = _model_column(chunk)
@@ -117,12 +155,12 @@ def order_hits(
     for _ in range(2):
         preferred = [
             i for i in remaining if hits[i].chunk.document.document_id in plan.sources
-            or (not plan.sources and any(key == "model" for key, _ in groups[i]))
+            or (not plan.sources and any(f.kind == "model" for f in groups[i]))
         ]
         if not preferred:
             break
         best = max(preferred, key=lambda i: (
-            any(key == "model" for key, _ in groups[i]),
+            any(f.kind == "model" for f in groups[i]),
             len(groups[i] - covered) if options.selection == "coverage" else 0,
         ))
         chosen.append(best)
@@ -154,6 +192,20 @@ def _reserve(
     return chars
 
 
+def _parent_key(chunk: Chunk) -> tuple[Document, str | None, str | None]:
+    return chunk.document, chunk.parent_id, chunk.locator.table_id
+
+
+def _expansions(chunk: Chunk, family: list[Chunk], options: Options) -> Iterator[tuple[Chunk, ...]]:
+    yield tuple(family)
+    if options.selection == "coverage" and chunk.cells and chunk.locator.table_id:
+        origins = tuple(
+            c for c in family if c == chunk or _table_header(c) or (not c.cells and c.text in chunk.footnotes)
+        )
+        if 1 < len(origins) < len(family):
+            yield origins
+
+
 def select_context(
     hits: tuple[Hit, ...], plan: Plan, options: Options, *, chunks: tuple[Chunk, ...] = (),
 ) -> tuple[tuple[Evidence, ...], list[dict]]:
@@ -183,9 +235,9 @@ def select_context(
 
     siblings = defaultdict(list)
     if options.strategy not in {"window", "row"}:
-        parents = {(h.chunk.document, h.chunk.parent_id) for h in eligible if h.chunk.parent_id}
+        parents = {_parent_key(h.chunk) for h in eligible if h.chunk.parent_id}
         for chunk in by_id.values():
-            group = (chunk.document, chunk.parent_id)
+            group = _parent_key(chunk)
             if group in parents and chunk.chunk_id not in rejected and not _wrong_model(chunk, plan):
                 siblings[group].append(child_only(chunk))
 
@@ -222,15 +274,17 @@ def select_context(
             excluded.append({"chunk_id": chunk.chunk_id, "reason": reason})
             continue
         members = ()
-        family = siblings.get((chunk.document, chunk.parent_id), ())
-        if len(family) > 1 and not included.intersection(c.chunk_id for c in family):
-            parent = "\n".join(c.text for c in family)
-            room = available
-            if options.selection == "coverage":
-                represented = covered.union(*(labels[c.chunk_id] for c in family))
-                room -= _reserve(ordered[i + 1:], limit - len(selected) - 1, labels, represented)
-            if len(parent) <= room:
-                text, members = parent, tuple(family)
+        family = siblings.get(_parent_key(chunk), ())
+        if len(family) > 1 and chunk in family and not included.intersection(c.chunk_id for c in family):
+            for expansion in _expansions(chunk, family, options):
+                parent = "\n".join(c.text for c in expansion)
+                room = available
+                if options.selection == "coverage":
+                    represented = covered.union(*(labels[c.chunk_id] for c in expansion))
+                    room -= _reserve(ordered[i + 1:], limit - len(selected) - 1, labels, represented)
+                if len(parent) <= room:
+                    text, members = parent, expansion
+                    break
         for member in members or (chunk,):
             included.add(member.chunk_id)
             if options.selection == "coverage":

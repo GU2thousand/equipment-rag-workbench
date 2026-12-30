@@ -112,7 +112,10 @@ def compute(plan: Plan, claims: tuple[Claim, ...], calendar: Calendar | None) ->
         exclusion = _EXCLUDED.match(_compact(claim.original_quote))
         if exclusion and exclusion[1] in question:
             raise CalculationError("UNCOVERED")
-    subsidy = "subsidy" in plan.intents or "补贴" in question or "补助" in question
+    topic = question
+    if "deadline" in plan.intents and plan.query.service_item:
+        topic = question.replace(_compact(plan.query.service_item), "")
+    subsidy = "subsidy" in plan.intents or "补贴" in topic or "补助" in topic
     deadline = "deadline" in plan.intents or ("受理" in question and not subsidy)
     if subsidy == deadline or plan.query.compare_dates:
         raise CalculationError("UNCOVERED")

@@ -10,6 +10,7 @@ from datetime import date
 from ..indexing import explicit_source
 from .dictionaries import (
     ATTRIBUTES,
+    CIVIC_REWRITES,
     EQUIPMENT_ACTIONS,
     EQUIPMENT_WARNINGS,
     OBJECTS,
@@ -85,8 +86,18 @@ _DATE = re.compile(
 )
 _PUBLICATION = r"(?:发布|公布|印发|发文|制定)"
 _LOCATION = re.compile(r"第\s*(\d{1,4})\s*(页|张(?:幻灯片)?|张?幻灯片)|(?:幻灯片|slide)\s*#?(\d{1,4})", re.IGNORECASE)
+_EXCEPTION_LOCATION = re.compile(
+    rf"(?:和|与|及|以及|、|还有)\s*(?:{_LOCATION.pattern})\s*(?:的|中|里)?\s*"
+    r"(?:例外|脚注|注释|不予受理|不受理情形)", re.IGNORECASE,
+)
 _FILE = re.compile(r"(?<![\w.-])[\w.-]+\.(?:xlsx?|pdf|pptx?|docx?|csv|html?)(?![a-z0-9])", re.IGNORECASE)
 _TITLE = re.compile(r"《([^》]+)》")
+_DOC_SUFFIX = re.compile(r"(?:指南|细则|通告|公告|手册|文件|办法|规定|须知|政策|条例|通知|说明)$")
+_SERVICE_ACTION = re.compile(r"(.{3,})(报名|预约|申办|办理|登记|备案|认领|申领|借用|增设)$")
+_PERSON_NAME = re.compile(
+    r"(工作人员|经办人|承办人|负责人|审批人员?|联系人|申请人)的?(?:姓名|名字|叫什么|是谁|姓什么)"
+)
+_MATERIAL_DUE = re.compile(r"最[晚迟](?:何时|什么时候|哪天|几号)?(?:提交|交|递交)(?:申请)?材料")
 _COMPARE = re.compile(r"对比|比较|区别|差异|不同|对照|相比|新旧|compare|\bvs\b")
 _PAST = re.compile(
     r"新旧|当时|(?:历史|原来?|旧|以前|之前|过去|以往|往年)的?"
@@ -119,7 +130,8 @@ def _terms(text: str, words: dict[str, str]) -> tuple[str, ...]:
 
 
 def _catalog(documents: tuple[Document, ...]) -> tuple[_Sources, _Scopes]:
-    sources = {}
+    sources: _Sources = {}
+    nicknames: _Sources = {}
     scopes = {"region": {}, "service_item": {}, "applicable_object": aliases(OBJECTS)}
     for doc in documents:
         for field in _SCOPE:
@@ -130,18 +142,35 @@ def _catalog(documents: tuple[Document, ...]) -> tuple[_Sources, _Scopes]:
             scopes["region"][doc.region[:-1]] = doc.region
         names = [doc.title, doc.filename, doc.document_number, doc.document_id]
         for alias in doc.aliases:
-            if doc.domain == "equipment" and _MODEL.fullmatch(alias) and not _CODE.fullmatch(alias):
+            if len(alias.strip()) < 2:
+                continue
+            if doc.domain == "civic":
+                nicknames.setdefault(_normalize(alias), []).append(doc)
+                continue
+            if _MODEL.fullmatch(alias) and not _CODE.fullmatch(alias):
                 continue
             letters = iter(doc.service_item)
-            if len(alias) >= 2 and all(ch in letters for ch in alias):
-                scopes["service_item"][alias] = doc.service_item
-            else:
+            if not all(ch in letters for ch in alias):
                 names.append(alias)
         if code := _CODE.match(doc.filename):
             names.append(code[0])
         for name in names:
             if len(name.strip()) >= 2:
                 sources.setdefault(_normalize(name).casefold(), []).append(doc)
+    services = scopes["service_item"]
+    for item in tuple(services):
+        if match := _SERVICE_ACTION.fullmatch(item):
+            services.setdefault(match[2] + match[1], item)
+    for alias, docs in nicknames.items():
+        if alias.casefold() in sources:
+            continue
+        item = _single(_unique(d.service_item for d in docs))
+        letters = iter(item)
+        shared = len({d.region for d in docs}) > 1
+        if item and not _DOC_SUFFIX.search(alias) and (shared or all(ch in letters for ch in alias)):
+            services.setdefault(alias, item)
+        else:
+            sources[alias.casefold()] = docs
     return sources, scopes
 
 
@@ -153,7 +182,7 @@ def _sources(text: str, catalog: _Sources, entities: _Entities) -> tuple[tuple[s
     pattern = "|".join(filter(None, (
         _TITLE.pattern, _FILE.pattern, _pattern(known), _CODE.pattern, _NUMBER.pattern,
     )))
-    numbers, names, ids, explicit_ids, unknown = [], [], [], [], []
+    numbers, names, nicknames, ids, explicit_ids, unknown = [], [], [], [], [], []
     ambiguous = {}
 
     def capture(match: re.Match) -> str:
@@ -173,7 +202,8 @@ def _sources(text: str, catalog: _Sources, entities: _Entities) -> tuple[tuple[s
         matches = catalog.get(key, [])
         if not matches:
             unknown.append(raw)
-        if len({d.document_family_id for d in matches if d.domain == "equipment"}) > 1:
+        if (len({d.document_family_id for d in matches if d.domain == "equipment"}) > 1
+                or len({d.service_item for d in matches if d.domain == "civic"}) > 1):
             ambiguous[raw] = {d.document_id for d in matches}
             return prefix + " "
         for doc in matches:
@@ -184,13 +214,17 @@ def _sources(text: str, catalog: _Sources, entities: _Entities) -> tuple[tuple[s
             if key == _normalize(doc.document_number).casefold() or _CODE.fullmatch(key):
                 numbers.append(doc.document_number)
             elif not direct:
-                names.append(doc.filename if _FILE.fullmatch(key) else doc.title)
+                name = doc.filename if _FILE.fullmatch(key) else doc.title
+                if doc.domain == "civic" and key != _normalize(name).casefold():
+                    nicknames.extend(a for a in doc.aliases if _normalize(a).casefold() == key)
+                else:
+                    names.append(name)
         return prefix + " "
 
     rest = re.sub(pattern, capture, text, flags=re.IGNORECASE)
     entities["ambiguous_source"] = tuple(name for name, choices in ambiguous.items() if choices.isdisjoint(ids))
     entities.update(document_id=_unique(explicit_ids), document_name=_unique(names), document_number=_unique(numbers),
-                    unmatched_source=_unique(unknown))
+                    document_alias=_unique(nicknames), unmatched_source=_unique(unknown))
     return _unique(ids), rest
 
 
@@ -215,7 +249,7 @@ def _dates(text: str, entities: _Entities) -> tuple[tuple[date, ...], bool]:
                 or re.match(rf"\s*{_PUBLICATION}", text[m.end():])):
             published.append(m[0])
         elif (re.search(r"受理(?:日[期]?|时间)?(?:为|是|于|在|:)?\s*$", text[:m.start()])
-                or re.match(r"\s*(?:正式|已)?受理(?!条件|范围|要求|材料|流程|对象|时限)", text[m.end():])):
+                or re.match(r"\s*(?:正式|已|被)?受理(?!条件|范围|要求|材料|流程|对象|时限)", text[m.end():])):
             if not day:
                 return (), True
             accepted.append(value)
@@ -233,22 +267,38 @@ def _dates(text: str, entities: _Entities) -> tuple[tuple[date, ...], bool]:
     return tuple(dict.fromkeys(days)), False
 
 
-def _extract(text: str, domain: Domain, scopes: _Scopes) -> _Entities:
-    fields = {key: _terms(text, names) for key, names in scopes.items()} if domain == "civic" else {}
-    fields["model"] = _unique(code for code in _MODEL.findall(text) if not _CODE.fullmatch(code))
+def _extract(text: str, domain: Domain, scopes: _Scopes) -> tuple[_Entities, str]:
+    fields: _Entities = {}
+    request = text
     if domain == "civic":
-        fields["row"] = _terms(text, aliases(ROWS))
+        services = scopes["service_item"]
+        fields["service_item"] = _terms(text, services)
+        if fields["service_item"]:
+            request = re.sub(_pattern(services), " ", text)
+        fields["region"] = _terms(request, scopes["region"])
+        fields["applicable_object"] = _terms(request, scopes["applicable_object"])
+        fields["row"] = _terms(request, aliases(ROWS))
+    fields["model"] = _unique(code for code in _MODEL.findall(text) if not _CODE.fullmatch(code))
     measures = _MEASURE.findall(_LOCATION.sub(" ", _DATE.sub(" ", text)))
     fields["amount"] = _unique(n + unit for n, unit in measures if unit in {"元", "万元"})
     fields["quantity"] = tuple(n for n, _ in measures)
     fields["unit"] = tuple(unit for _, unit in measures)
-    return fields
+    return fields, request
 
 
-def _required(text: str, domain: Domain) -> tuple[str, ...]:
+def _required(text: str, domain: Domain, services: tuple[str, ...] = ()) -> tuple[str, ...]:
     if domain == "civic":
+        text = _PERSON_NAME.sub(r"\1姓名", text)
+        text = _MATERIAL_DUE.sub("提交期限", text)
         text = re.sub(_pattern(aliases(ROWS)), " ", text)
-        text = re.sub(r"核定费用|实际费用|总费用", " ", text)
+        text = re.sub(r"核定费用|实际费用|总费用|从(?:提交|交|递交)材料到", " ", text)
+        text = re.sub(
+            r"(?:持有?|具备|接入|达到|满足)(?:什么|哪种|何种)|(?:要求|应保留|需达到)(?:多少|几)"
+            r"|(?:通知|送达)后(?:几|多少)[日天]内|多久才(?:行|够|能申请)",
+            "受理条件", text,
+        )
+        if any(item.endswith(("补贴", "补助")) for item in services):
+            text = re.sub(r"比例|上限|封顶|实际金额|补贴金额|补助金额|多少钱|多少元", "补贴", text)
     else:
         text = re.sub(r"(材料|资料|凭证|发票|订单|单据)(?:的|状态|显示|有)?异常", r"\1", text)
     required = _terms(text, aliases(ATTRIBUTES[domain]))
@@ -259,7 +309,7 @@ def _required(text: str, domain: Domain) -> tuple[str, ...]:
 
 def _time_and_location(
     query: Query, text: str, rest: str, entities: _Entities, source: Document | None,
-    today: date | None,
+    today: date | None, required: tuple[str, ...],
 ) -> tuple[Query, str | None]:
     days, invalid = _dates(rest, entities)
     changes = {}
@@ -273,6 +323,14 @@ def _time_and_location(
     comparison = query.compare_dates or "新旧" in rest or compare_now or (past and _CURRENT.search(rest))
     if invalid or (comparison and len(set(explicit or days)) < 2):
         clarify = "MISSING_TIME"
+    elif query.domain == "civic" and entities["accepted_on"] and not days and not comparison:
+        accepted = _single(entities["accepted_on"])
+        if not accepted or (_CURRENT.search(rest) and (not today or accepted != today.isoformat())):
+            clarify = "MISSING_TIME"
+        elif query.as_of and query.as_of.isoformat() != accepted:
+            clarify = "AMBIGUOUS_SCOPE"
+        else:
+            changes["as_of"] = date.fromisoformat(accepted)
     elif past and not days and not explicit:
         if (source and source.status in {"DEPRECATED", "EXPIRED"}
                 and source.effective_from and source.effective_to):
@@ -300,14 +358,22 @@ def _time_and_location(
     if legacy := explicit_source(text):
         for key, number in legacy["locator"].items():
             locations["slide_number" if key == "slide" else key].append(str(number))
-    for m in _LOCATION.finditer(rest):
+    mentions = tuple(_LOCATION.finditer(rest))
+    for m in mentions:
         field = "page_number" if m[2] == "页" else "slide_number"
         locations[field].append(m[1] or m[3])
+    local_exception = (
+        query.domain == "civic" and not query.page_number and not query.slide_number
+        and len(mentions) == 1 and "首页" not in rest
+        and "例外" in required and len(required) > 1 and _EXCEPTION_LOCATION.search(rest)
+    )
     for field, values in locations.items():
         entities[field] = _unique(values)
         if number := _single(entities[field]):
             if not int(number) or getattr(query, field) not in (None, int(number)):
                 clarify = "AMBIGUOUS_SOURCE"
+            elif local_exception:
+                entities["exception_" + field] = (number,)
             else:
                 changes[field] = int(number)
     if len(entities["page_number"]) + len(entities["slide_number"]) > 1:
@@ -331,7 +397,7 @@ def _civic_scope(
             scope[field] = single
             entities[field] = (single,)
     query = query.model_copy(update=scope)
-    if entities["unmatched_source"]:
+    if entities["unmatched_source"] or entities["ambiguous_source"]:
         return query, None
     if not entities["service_item"] and not ids:
         return query, "MISSING_SERVICE" if required or entities["row"] else None
@@ -389,7 +455,10 @@ def _intent(
             or _COMPARE.search(text)):
         intents.append("compare")
     risk = "安全" in required or ("故障" in required and re.search(r"异常|危险|安全|紧急|优先", text))
-    if risk or {"受理条件", "适用对象", "例外"} & set(required) or re.search(r"适用|能否|是否可以|能不能|可以.*吗", text):
+    conditional = re.search(r"适用|能否|是否可以|能不能|可以.*吗", text)
+    if query.domain == "civic":
+        conditional = conditional or re.search(r"(?:是否|能|会被|可以)受理|允许.*吗|能.*[吗不][?.]?$", text)
+    if risk or {"受理条件", "适用对象", "例外"} & set(required) or conditional:
         intents.append("condition")
     if entities.get("row") or re.search(r"表格|表中|表里|清单|单元格|第\d+行", text):
         intents.append("table")
@@ -397,7 +466,10 @@ def _intent(
         intents.append("process")
 
     calculate = re.search(r"帮.*算|请计算|算算|算出|计算一下|换算|求出|合计", text)
-    deadline = query.domain == "civic" and re.search(r"最晚|截止日期|到期日|几号办结|哪天办结|办结日期|何时办结", text)
+    deadline = query.domain == "civic" and re.search(
+        r"办理截止日|办结日期|办结截止日|(?<!提交)截止日期|到期日|(?:哪天|几号|何时|什么时候|最晚|最迟)(?:能|可以)?办结",
+        text,
+    )
     subsidy = "补贴" in required and (
         calculate or entities["amount"] or re.search(r"能补多少|能领多少|具体金额|实际补贴|能拿多少", text)
     )
@@ -428,7 +500,7 @@ def _history(query: Query, text: str, scopes: _Scopes, entities: _Entities) -> t
     if not re.search(r"这[个款项台]|该[款项型机]|上述|它|那|呢", text):
         return ()
     for previous in reversed(query.history):
-        prior = _extract(_normalize(previous), query.domain, scopes)
+        prior, _ = _extract(_normalize(previous), query.domain, scopes)
         if any(len(prior.get(field, ())) > 1 and not entities.get(field) for field in (*_SCOPE, "model")):
             return ()
         if entities.get("service_item") and prior.get("service_item") != entities["service_item"]:
@@ -474,14 +546,13 @@ def _variants(
     original = (query.question,)
     contextual = " ".join((*additions, text))
     if rewriter is None:
-        terms = ATTRIBUTES[query.domain]
-        names = aliases({k: v for k, v in terms.items() if k in {
-            "申请材料", "办理时限", "受理条件", "办理流程", "办理地点", "操作步骤", "起算点", "噪声",
-        }})
         if query.domain == "civic":
-            names.update(aliases(ROWS))
+            names = CIVIC_REWRITES | aliases(ROWS)
             for terms in scopes.values():
                 names.update(terms)
+        else:
+            terms = ATTRIBUTES[query.domain]
+            names = aliases({k: terms[k] for k in ("操作步骤", "起算点", "噪声")})
         proposed = re.sub(_pattern(names), lambda match: names[match[0]], contextual)
     else:
         try:
@@ -495,9 +566,12 @@ def _variants(
     if proposed == query.question:
         return original, "unchanged"
     normalized = _normalize(proposed)
+    before, request = _extract(contextual, query.domain, scopes)
+    after, revised = _extract(normalized, query.domain, scopes)
     if (_protected(contextual, query.domain) != _protected(normalized, query.domain)
-            or _extract(contextual, query.domain, scopes) != _extract(normalized, query.domain, scopes)
-            or _required(contextual, query.domain) != _required(normalized, query.domain)
+            or before != after
+            or _required(request, query.domain, before.get("service_item", ()))
+            != _required(revised, query.domain, after.get("service_item", ()))
             or _LOCATION.search(normalized) or _sources(normalized, catalog, {})[1] != normalized):
         return original, "protected_change"
     return (*original, proposed), "history" if additions else "rewritten"
@@ -517,18 +591,24 @@ def understand(
     entities: _Entities = {}
     sources, rest = _sources(text, catalog, entities)
     rest = _EXCLUDED_TIME.sub(" ", rest)
-    entities.update(_extract(rest, query.domain, scopes))
+    fields, request = _extract(rest, query.domain, scopes)
+    entities.update(fields)
     source_id = _single(query.document_ids or entities["document_id"] or sources)
     source = next((d for d in documents if d.document_id == source_id), None) if source_id else None
-    effective, clarify = _time_and_location(query, text, rest, entities, source, today)
-    required = _required(rest, query.domain)
     additions = ()
     if options.rewrite and query.history and not sources:
         additions = _history(query, rest, scopes, entities)
+    services = entities.get("service_item", ())
+    if query.domain == "civic" and not services:
+        ids = query.document_ids or sources
+        item = query.service_item or _single(_unique(d.service_item for d in documents if d.document_id in ids))
+        services = (item,) if item else ()
+    required = _required(request, query.domain, services)
+    effective, clarify = _time_and_location(query, text, rest, entities, source, today, required)
     if query.domain == "civic":
         effective, missing = _civic_scope(effective, documents, sources, entities, required, today)
         clarify = clarify or missing
-    intents, missing = _intent(rest, effective, entities, required, sources)
+    intents, missing = _intent(request, effective, entities, required, sources)
     clarify = clarify or missing
     if clarify:
         intents.append("clarify")
