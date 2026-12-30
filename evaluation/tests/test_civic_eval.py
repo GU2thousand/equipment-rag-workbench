@@ -199,3 +199,39 @@ def test_failure_does_not_skip_questions_or_leak_labels(monkeypatch, tmp_path):
         data = stream.read()
     assert "sensitive exception detail" not in data
     assert json.loads(data.splitlines()[0])["exception"] == "TimeoutError"
+
+
+def test_stage_distinguishes_io_errors_from_defects_and_continues(monkeypatch, tmp_path, capsys, caplog):
+    cases = [_case(1), _case(2), _case(3)]
+    original = Workbench.ask
+
+    def ask(self, query):
+        if query.question == cases[0]["question"]:
+            raise TimeoutError("private timeout detail")
+        if query.question == cases[1]["question"]:
+            raise AssertionError("private assertion detail")
+        return original(self, query)
+
+    monkeypatch.setattr(Workbench, "ask", ask)
+    path = tmp_path / "records.jsonl.gz"
+    summary, outcomes = civic_eval.run_stage(path, stages(0)["S0"], (), cases)
+    with gzip.open(path, "rt") as stream:
+        records = [json.loads(line) for line in stream]
+    assert summary["attempts"] == summary["metrics"]["all_correct"]["denominator"] == len(outcomes) == 3
+    assert summary["error"] == 2 and summary["returned"] == 1
+    assert summary["exceptions"] == {"TimeoutError": 1, "AssertionError": 1}
+    assert [row["exception_category"] for row in records] == ["io", "unexpected", None]
+    assert records[2]["prediction"] is not None
+    captured = capsys.readouterr()
+    output = json.dumps([records, summary, outcomes]) + captured.out + captured.err + caplog.text
+    for text in ("private timeout detail", "private assertion detail", "Traceback"):
+        assert text not in output
+
+
+def test_stage_propagates_keyboard_interrupt(monkeypatch, tmp_path):
+    def interrupt(self, query):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Workbench, "ask", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        civic_eval.run_stage(tmp_path / "interrupted.jsonl.gz", stages(0)["S0"], (), [_case(1)])
