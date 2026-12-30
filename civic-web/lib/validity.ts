@@ -12,3 +12,14 @@ export function citationSelection(result: Answer, index: number, asOf: string): 
   const target = result.citations[index]
   return target && { target, asOf: result.claims[index]?.effective_date ?? asOf }
 }
+
+export function candidateDates(result: Answer, hit: Answer['candidates'][number], asOf: string): string[] {
+  const dates = new Set<string>()
+  for (const claim of result.claims) {
+    if (claim.chunk_id === hit.chunk_id && claim.document_id === hit.document_id && claim.effective_date) {
+      dates.add(claim.effective_date)
+    }
+  }
+  if (dates.size) return [...dates]
+  return hit.effective_dates?.length ? [...new Set(hit.effective_dates)] : [asOf]
+}

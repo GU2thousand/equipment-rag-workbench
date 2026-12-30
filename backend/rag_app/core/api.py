@@ -22,7 +22,7 @@ from .answer import SemanticVerifier
 from .cache import CivicCache
 from .calculations import Calendar
 from .catalog import Catalog, Snapshot, pending, submission
-from .eligibility import can_publish, visible
+from .eligibility import can_publish, valid_on, visible
 from .graphql_api import execute_query
 from .models import Document, Domain, Options, Parsed, Principal, Query, Result
 from .parsing import VisionProvider, parse_document
@@ -170,12 +170,15 @@ def _dto(view: Snapshot, result: Result, request_id: str) -> dict:
                 "quote": claim.original_quote,
             }
         )
+    query = result.plan.query
+    days = query.compare_dates or (query.as_of or view.bench.today or date.today(),)
     candidates = [
         {
             "document_id": h.chunk.document.document_id,
             "title": h.chunk.document.title,
             "chunk_id": h.chunk.chunk_id,
             "block_id": h.chunk.block_id,
+            "effective_dates": [day.isoformat() for day in days if valid_on(h.chunk.document, day)],
             "score": h.score,
             "lanes": h.lanes,
             "rerank_score": h.rerank_score,

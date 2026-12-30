@@ -83,6 +83,22 @@ def test_auth_precedes_body_parsing_and_credentials_are_server_side(client):
     assert upload(client, owner="a").status_code == 422
 
 
+def test_debug_candidates_use_the_resolved_policy_dates_even_without_a_form_date(client):
+    first = upload(client).json()["document"]
+    second = upload(client, "受理后3个工作日办结。".encode(), supersedes=first["document_id"], **NEXT).json()["document"]
+    for prefix, dates in [
+        ("按2025年12月31日，", {first["document_id"]: ["2025-12-31"]}),
+        ("比较2025年12月31日与2026年1月1日，", {
+            first["document_id"]: ["2025-12-31"], second["document_id"]: ["2026-01-01"],
+        }),
+    ]:
+        payload = {"question": prefix + QUESTION["question"], "as_of": None}
+        result = client.post("/v1/ask", json=payload, headers=auth("staff")).json()
+        assert result["verified"]
+        assert {c["document_id"]: c["effective_dates"] for c in result["candidates"]} == dates
+        assert client.post("/v1/ask", json=payload).json()["candidates"] == []
+
+
 def test_scoped_documents_immutable_original_answer_trace_and_negative_controls(client):
     result = upload(client).json()
     document = result["document"]

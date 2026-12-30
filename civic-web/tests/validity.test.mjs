@@ -1,9 +1,25 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { answer } from '../lib/schema.ts'
-import { citationSelection, validityOn } from '../lib/validity.ts'
+import { candidateDates, citationSelection, validityOn } from '../lib/validity.ts'
 
 const term = { status: 'ACTIVE', effective_from: '2025-01-01', effective_to: '2025-01-31' }
+
+test('debug dates stay bound to the cited chunk, document and available query dates', () => {
+  const hit = { document_id: 'old', chunk_id: 'id' }
+  const claims = [
+    { ...hit, effective_date: '2024-02-29' },
+    { ...hit, effective_date: '2024-02-29' },
+    { ...hit, chunk_id: 'alternate', effective_date: '2024-02-15' },
+    { ...hit, document_id: 'other', effective_date: '2026-10-01' },
+  ]
+  const fallback = '2026-10-01'
+  assert.deepEqual(candidateDates({ claims }, hit, fallback), ['2024-02-29'])
+  assert.deepEqual(candidateDates({ claims: [] }, { ...hit, effective_dates: ['2025-03-04'] }, fallback), ['2025-03-04'])
+  assert.deepEqual(candidateDates({ claims: [] }, hit, fallback), [fallback])
+  assert.deepEqual(candidateDates({ claims: [...claims, { ...hit, effective_date: '2024-01-02' }] }, hit, fallback),
+    ['2024-02-29', '2024-01-02'])
+})
 
 test('published policies are not necessarily in force on the query date', () => {
   assert.equal(validityOn(term, '2026-10-01'), '已到期')

@@ -74,6 +74,7 @@ const source = {
 const citation = z.object({ ...identity, ...source, citation_id: id, quote: text })
 const candidate = z.object({
   ...source, title: text, score: z.number(), lanes: z.record(text, scores), rerank_score: z.number().nullable(),
+  effective_dates: z.array(z.iso.date()).optional(),
 })
 const claim = z.object({
   claim_id: id,

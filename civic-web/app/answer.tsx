@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { position } from '../lib/locator'
-import { citationSelection } from '../lib/validity'
+import { candidateDates, citationSelection } from '../lib/validity'
 import { traceReport, type Answer, type OpenDocument, type Session } from '../lib/schema'
 import { Loading, Problem, useRead } from './controls'
 import { Icon } from './icons'
@@ -40,14 +40,14 @@ function Debug({ result, session, inspect, asOf }: Pick<Props, 'result' | 'sessi
       {open ? '收起追踪记录' : '查看追踪记录'}</button>}
     {session && open && <Trace session={session} id={result.trace_id} />}
     <h3>候选片段 · {result.candidates.length}</h3>
-    {result.candidates.map((hit, i) => <button key={hit.chunk_id} className="candidate"
-      onClick={() => inspect({ target: hit, asOf })}>
-      <span>{i + 1}. {hit.title} · {position(hit.locator)}</span>
+    {result.candidates.flatMap((hit, i) => candidateDates(result, hit, asOf).map(day =>
+      <button key={hit.chunk_id + day} className="candidate" onClick={() => inspect({ target: hit, asOf: day })}>
+      <span>{i + 1}. {hit.title} · {position(hit.locator)} · {day}</span>
       <small>融合分 {hit.score.toFixed(4)}　{hit.rerank_score != null && '重排分 ' + hit.rerank_score.toFixed(4)}
         {Object.entries(hit.lanes).map(([lane, scores]) =>
           <span key={lane}>　{lane} {Object.entries(scores).map(([k, v]) => k + ' ' + v.toFixed(3)).join(' · ')}</span>)}
       </small>
-    </button>)}
+    </button>))}
     {result.debug.exclusions.length > 0 && <details>
       <summary>已排除的片段 · {result.debug.exclusions.length}</summary>
       <ul>{result.debug.exclusions.map((exclusion, index) =>

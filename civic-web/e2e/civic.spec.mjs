@@ -321,6 +321,7 @@ test('a comparison opens both citations at their own effective dates', async ({ 
   const answer = await submit(page, 'answered')
   expect(answer.verified).toBe(true)
   const sources = page.getByRole('region', { name: '问答结果' }).getByRole('button', { name: /^查看原文/ })
+  await page.getByText('检索调试', { exact: true }).click()
   for (const [version, day] of [['v1', '2024-01-01'], ['v2', '2026-01-01']]) {
     const index = answer.citations.findIndex(c => c.title === policy && c.document_version === version)
     expect(index).toBeGreaterThanOrEqual(0)
@@ -331,6 +332,11 @@ test('a comparison opens both citations at their own effective dates', async ({ 
     await expect(dialog.getByText(day, { exact: true })).toBeVisible()
     await expect(dialog.locator('[data-selected=true]')).toBeInViewport()
     await capture(page, 'comparison-' + version)
+    await button(dialog, '关闭').click()
+    const candidates = page.getByRole('button').filter({ hasText: policy }).filter({ hasText: day })
+    await candidates.first().click()
+    await expect(dialog).toContainText(version + ' · 有效')
+    await expect(dialog.getByText(day, { exact: true })).toBeVisible()
     await button(dialog, '关闭').click()
   }
 })
