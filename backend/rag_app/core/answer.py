@@ -54,7 +54,11 @@ _ACTION = re.compile(r"安全|停止|停机|停用|断电|切断|关闭|隔离|�
 _FILING = re.compile(r"取证|凭证|证据|留存|保留|拍照|录像|记录|登记|存档|归档|截图|资料|材料|补证|补录|日志")
 _COLLECT = re.compile(r"为.{0,8}(?:材料|资料|记录|日志|凭证|证据)|取证|补证|补录|拍照|录像|截图|留存|补齐|采集|收集")
 _PROHIBIT = re.compile(r"禁止|不得|严禁|不应|不可|不要|切勿|不能|勿")
-_FOLLOW = re.compile(r"再|然后|随后|上报|报修|报告|通知|联系|提交|排查|检修|确认|复核|转交")
+_FOLLOW = re.compile(
+    r"(?:随后|然后|接着|之后|最后|再|并|同时|[，,。！；;、\n])[ \t　，,：:]*(?:立即|及时|请|应|须)?"
+    r"(?:上报|报修|报告|通知|联系|提交|排查|检修|确认|复核|核对|检查|转交|隔离|疏散|撤离|切断|断电|报警"
+    r"|取证|留存|保留|拍照|录像|记录|登记|存档|归档|截图|补证|补录)"
+)
 _REMOTE_STOP = re.compile(r"(?:停止|中止|终止|暂停|结束|退出|断开).{0,6}远程|远程.{0,6}(?:停止|中止|终止|暂停)")
 _NEGATED_STOP = re.compile(r"(?:不得|不要|不可|禁止|无需|不应|不能|勿|不必)(?:立即)?(?:停止|停机|断开|暂停|中止|终止)")
 _CONTACT = re.compile(r"联系|联络|通知|报修|上报|拨打|转交|转接|转至|交由")
@@ -137,6 +141,20 @@ def _specific_matches(candidates: list[Claim], plan: Plan) -> set[str]:
         if term:
             question = question.replace(term, " ")
     if plan.query.domain == "equipment":
+        acronym = re.fullmatch(
+            r"(?:请问\s*)?([A-Za-z]{2,})\s*(?:的?(?:含义|意思|定义)是什么|是什么意思|指什么|代表什么)[？?]?",
+            question.strip(),
+        )
+        if acronym:
+            entry = re.compile(
+                rf"{acronym[1]}\s*(?:的?(?:含义|意思|定义)[是为]|是指|意为|代表|指的是|指(?![的令示标针南数引导定]))"
+                r"\s*(?!未知|不明|暂无|未定|尚未|待定)([\u3400-\u9fffA-Za-z][^。！？?，,；;]+)。?"
+            )
+            meanings = {
+                c.claim_id: match[1] for c in candidates
+                if c.support == "extractive" and (match := entry.fullmatch(c.original_quote))
+            }
+            return set(meanings) if len(set(meanings.values())) == 1 else set()
         terms = set(_BIGRAM.findall(question))
         terms.difference_update({"如何", "哪些", "是否", "什么", "申请", "办理", "有关", "需要", "规定", "可以", "多少"})
         return {c.claim_id for c in candidates if any(term in c.text for term in terms)}
@@ -173,7 +191,8 @@ def _select(plan: Plan, sources: tuple[Origin, ...]) -> tuple[Claim, ...]:
     calculation = "calculation" in plan.intents
     if calculation:
         required.add("办理时限" if "deadline" in plan.intents else "补贴")
-    candidates = [claim for source in sources for claim in facts(source, plan)]
+    follow = _FOLLOW if safety else None
+    candidates = [claim for source in sources for claim in facts(source, plan, follow=follow)]
     specific_exception = (
         plan.query.domain == "civic" and required == {"例外"}
         and re.search(r"能否|可否|是否|能不能|可以吗|受理吗|申请吗", plan.query.question)
@@ -251,12 +270,12 @@ def _select(plan: Plan, sources: tuple[Origin, ...]) -> tuple[Claim, ...]:
 def _procedure_complete(plan: Plan, claims: tuple[Claim, ...]) -> bool:
     if not claims or not _priority(claims[0].text):
         return False
-    text = " ".join(c.text for c in claims)
+    text = "\n".join(c.text for c in claims)
     if _NEGATED_STOP.search(text):
         return False
     action = _ACTION.search(text) or _REMOTE_STOP.search(text)
     rest = text[action.end():]
-    if not (_FOLLOW.search(rest) or _FILING.search(rest)):
+    if not _FOLLOW.search(rest):
         return False
     question = plan.query.question
     if _FILING.search(question):

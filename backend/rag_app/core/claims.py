@@ -25,6 +25,8 @@ _HEADER = re.compile(
     rf"(.+?)(?:[（(\[【]\s*({_UNIT})\s*[）)\]】]|(?:\s+|/)\s*({_UNIT}))$"
 )
 _MODEL = re.compile(r"(?<![A-Z0-9])[A-Z]+-?\d+[A-Z0-9]*(?:[-.][A-Z0-9]+)*", re.IGNORECASE)
+_SENTENCE = re.compile(r"[^\n。！？]+[。！？]?")
+_OTHER_DEVICE = re.compile(r"(?:其他|其它|另[一外]|不同|其余|别的)[台款个]?(?:设备|型号|机型|产品|装置|机器)")
 _ROW_NAMES = aliases(ROWS)
 _ROW_TERM = re.compile("|".join(map(re.escape, sorted(_ROW_NAMES, key=len, reverse=True))))
 _EXCEPTION = re.compile(r"不予|不得|禁止|严禁|除外|例外|不适用|不享受补贴|仅限|只限|限于|^注[：:]|^脚注")
@@ -304,7 +306,31 @@ def extension_allowed(text: str) -> bool | None:
     return None
 
 
-def facts(origin: Origin, plan: Plan) -> Iterator[Claim]:
+def _same_device(first: str, step: str) -> bool:
+    models = set(_MODEL.findall(normalized(first).upper()))
+    subjects = equipment_subjects(first)
+    return (
+        not _OTHER_DEVICE.search(step)
+        and len(models) <= 1 and models.issuperset(_MODEL.findall(normalized(step).upper()))
+        and len(subjects) <= 1 and subjects.issuperset(equipment_subjects(step))
+    )
+
+
+def _sentences(text: str, follow: re.Pattern[str] | None) -> Iterator[str]:
+    start = end = 0
+    for sentence in _SENTENCE.finditer(text):
+        if (follow and end and sentence.start() == end and text[end - 1] in "。！"
+                and follow.match(sentence[0].lstrip(" \t　")) and _same_device(text[start:end], sentence[0])):
+            end = sentence.end()
+            continue
+        if end:
+            yield text[start:end]
+        start, end = sentence.span()
+    if end:
+        yield text[start:end]
+
+
+def facts(origin: Origin, plan: Plan, *, follow: re.Pattern[str] | None = None) -> Iterator[Claim]:
     chunk = origin.chunk
     if chunk.cells:
         yield from _table(origin, plan)
@@ -318,7 +344,7 @@ def facts(origin: Origin, plan: Plan) -> Iterator[Claim]:
         return
     targets = equipment_subjects(plan.query.question)
     context = set()
-    for i, sentence in enumerate(re.findall(r"[^\n。！？]+[。！？]?", chunk.text)):
+    for i, sentence in enumerate(_sentences(chunk.text, follow)):
         quote = sentence.strip()
         if not quote or quote.endswith(("，", ",", "、", "：", ":", "？", "?")):
             continue
