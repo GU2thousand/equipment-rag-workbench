@@ -15,7 +15,7 @@
 .record-main small { display: flex; align-items: center; gap: 4px 13px; flex-wrap: wrap; }
 .record > svg { color: #649085; }
 .badge { font-size: 13px; font-weight: 550; border-radius: 6px; padding: 3px 9px; color: #785023; background: #f9ede1; }
-.badge.ACTIVE { background: var(--mint); color: var(--teal); }
+.badge.valid { background: var(--mint); color: var(--teal); }
 .pagination { display: flex; align-items: center; justify-content: center; gap: 18px; margin-top: 24px; font-size: 14px; }
 .reader { padding: 22px 28px 30px; }
 .reader h2 { font-size: 24px; margin: 18px 0 7px; }

@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { position } from '../lib/locator'
+import { citationSelection } from '../lib/validity'
 import { traceReport, type Answer, type OpenDocument, type Session } from '../lib/schema'
 import { Loading, Problem, useRead } from './controls'
 import { Icon } from './icons'
@@ -22,7 +23,7 @@ function Trace({ id, session }: { id: string, session: Session }) {
   </p>
 }
 
-function Debug({ result, session, inspect }: { result: Answer, session: Session, inspect: OpenDocument }) {
+function Debug({ result, session, inspect, asOf }: Pick<Props, 'result' | 'session' | 'inspect' | 'asOf'>) {
   const [open, toggle] = useState(false)
   return <details className="debug panel">
     <summary>检索调试</summary>
@@ -39,7 +40,8 @@ function Debug({ result, session, inspect }: { result: Answer, session: Session,
       {open ? '收起追踪记录' : '查看追踪记录'}</button>}
     {session && open && <Trace session={session} id={result.trace_id} />}
     <h3>候选片段 · {result.candidates.length}</h3>
-    {result.candidates.map((hit, i) => <button key={hit.chunk_id} className="candidate" onClick={() => inspect(hit)}>
+    {result.candidates.map((hit, i) => <button key={hit.chunk_id} className="candidate"
+      onClick={() => inspect({ target: hit, asOf })}>
       <span>{i + 1}. {hit.title} · {position(hit.locator)}</span>
       <small>融合分 {hit.score.toFixed(4)}　{hit.rerank_score != null && '重排分 ' + hit.rerank_score.toFixed(4)}
         {Object.entries(hit.lanes).map(([lane, scores]) =>
@@ -55,13 +57,13 @@ function Debug({ result, session, inspect }: { result: Answer, session: Session,
 }
 
 type Props = {
-  result: Answer, question: string, session: Session, inspect: OpenDocument, edit: () => void,
+  result: Answer, question: string, asOf: string, session: Session, inspect: OpenDocument, edit: () => void,
 }
 
-export default function AnswerPanel({ result, question, session, inspect, edit }: Props) {
+export default function AnswerPanel({ result, question, asOf, session, inspect, edit }: Props) {
   const [selected, choose] = useState<number | null>(null)
   function open(index: number) {
-    const item = result.citations[index]
+    const item = citationSelection(result, index, asOf)
     if (item) {
       choose(index)
       inspect(item)
@@ -97,6 +99,6 @@ export default function AnswerPanel({ result, question, session, inspect, edit }
         </button>
       </>}
     </div>
-    <Debug result={result} session={session} inspect={inspect} />
+    <Debug result={result} session={session} inspect={inspect} asOf={asOf} />
   </section>
 }

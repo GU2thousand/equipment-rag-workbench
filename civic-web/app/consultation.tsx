@@ -2,7 +2,7 @@ import { useRef, useState, type FormEvent } from 'react'
 import { consult, message } from '../lib/api'
 import type { Answer, OpenDocument, Session } from '../lib/schema'
 import { Icon, type SymbolName } from './icons'
-import { Loading, Problem, recipients, regions, useAction } from './controls'
+import { Loading, Problem, demoDay, recipients, regions, useAction } from './controls'
 import AnswerPanel from './answer'
 
 const examples: { icon: SymbolName, title: string, question: string }[] = [
@@ -14,7 +14,7 @@ const examples: { icon: SymbolName, title: string, question: string }[] = [
 type Progress =
   | { kind: 'idle' }
   | { kind: 'streaming', text: string }
-  | { kind: 'done', result: Answer, question: string }
+  | { kind: 'done', result: Answer, question: string, asOf: string }
   | { kind: 'error', error: string }
 
 export default function Consultation({ session, inspect }: { session: Session, inspect: OpenDocument }) {
@@ -51,7 +51,7 @@ export default function Consultation({ session, inspect }: { session: Session, i
       const result = await consult(query, session, signal, part => {
         if (!signal.aborted) setProgress(old => old.kind === 'streaming' ? { ...old, text: old.text + part } : old)
       })
-      if (!signal.aborted) setProgress({ kind: 'done', result, question: prompt })
+      if (!signal.aborted) setProgress({ kind: 'done', result, question: prompt, asOf: day || demoDay })
     } catch (error) {
       if (!signal.aborted) setProgress({ kind: 'error', error: message(error) })
     }

@@ -77,6 +77,7 @@ const candidate = z.object({
 })
 const claim = z.object({
   claim_id: id,
+  effective_date: z.iso.date().nullish(),
   citation_id: id,
   document_id: documentId,
   document_version: text,
@@ -137,5 +138,6 @@ export type Submission = z.infer<typeof submission>
 export type Answer = z.infer<typeof answer>
 export type Source = Pick<z.infer<typeof citation>, 'document_id' | 'block_id' | 'locator'>
 export type Target = Source | Pick<Policy, 'document_id'>
-export type OpenDocument = (target: Target) => void
+export type DocumentSelection = { target: Target, asOf: string }
+export type OpenDocument = (selection: DocumentSelection) => void
 export type Session = { token: string, canPublish: boolean, expire: () => void } | null

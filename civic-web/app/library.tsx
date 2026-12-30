@@ -1,15 +1,17 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { request, message } from '../lib/api'
 import { position } from '../lib/locator'
-import { catalog, detail, type Detail, type OpenDocument, type Policy, type Session, type Target } from '../lib/schema'
+import { catalog, detail, type Detail, type DocumentSelection, type OpenDocument, type Policy, type Session, type Target } from '../lib/schema'
+import { validityOn } from '../lib/validity'
 import { Hero, Loading, Modal, Problem, demoDay, regions, useAction, useRead } from './controls'
 import { Icon } from './icons'
 
-const status = { ACTIVE: '有效', EXPIRED: '已到期', DEPRECATED: '已替代', PENDING_REVIEW: '待复核' }
+const status = { ACTIVE: '已发布', EXPIRED: '已到期', DEPRECATED: '已替代', PENDING_REVIEW: '待复核' }
 const limit = 10
 
-function Version({ doc }: { doc: Policy }) {
-  return <span className={'badge ' + doc.status}>{doc.document_version} · {status[doc.status]}</span>
+function Version({ doc, asOf }: { doc: Policy, asOf: string }) {
+  const label = validityOn(doc, asOf)
+  return <span className={label === '有效' ? 'badge valid' : 'badge'}>{doc.document_version} · {label}</span>
 }
 
 function validity(doc: Policy) {
@@ -32,15 +34,16 @@ function Results({ session, query, inspect, page, paginate }: Listings) {
     <p>尝试缩短关键词，或更改地区、版本和查询日期。</p>
   </section>
   const pages = Math.ceil(total / limit)
+  const asOf = new URLSearchParams(query).get('as_of') || demoDay
   return <section aria-label="检索结果" className="listings">
     <div className="split">
-      <h2>检索结果 <span>{total}</span></h2><small>第 {page + 1} / {pages} 页</small>
+      <h2>检索结果 <span>{total}</span></h2><small>查询日 {asOf} · 第 {page + 1} / {pages} 页</small>
     </div>
     <div className="panel records">
-      {items.map(doc => <button className="record" key={doc.document_id} onClick={() => inspect(doc)}>
+      {items.map(doc => <button className="record" key={doc.document_id} onClick={() => inspect({ target: doc, asOf })}>
         <span className="record-icon"><Icon name="document" size={23} /></span>
         <span className="record-main">
-          <span><strong>{doc.title}</strong><Version doc={doc} /></span>
+          <span><strong>{doc.title}</strong><Version doc={doc} asOf={asOf} /></span>
           <small><span>{doc.document_number}</span><span>{doc.applicable_object}</span><span>{validity(doc)}</span></small>
           {doc.visibility === 'restricted' && <small><Icon name="lock" size={13} />受限访问</small>}
         </span>
@@ -65,7 +68,7 @@ export function Library({ session, inspect }: { session: Session, inspect: OpenD
   function search(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const form = new FormData(event.currentTarget)
-    const params = new URLSearchParams({ domain: 'civic', limit: String(limit) })
+    const params = new URLSearchParams({ domain: 'civic', limit: String(limit), as_of: demoDay })
     for (const key of ['region', 'version', 'as_of', 'search']) {
       const value = String(form.get(key) || '').trim()
       if (value) params.set(key, value)
@@ -165,25 +168,27 @@ function Blocks({ blocks, target }: { blocks: Detail['blocks'], target: Target }
   </>
 }
 
-type ReaderProps = { target: Target, session: Session, close: () => void }
+type ReaderProps = DocumentSelection & { session: Session, close: () => void }
 
-export function Reader({ target, session, close }: ReaderProps) {
+export function Reader({ target, asOf, session, close }: ReaderProps) {
   const state = useRead('documents/' + encodeURIComponent(target.document_id), session, detail)
   return <Modal name="政策详情" onClose={close}>
     {state.kind === 'pending' && <Loading>正在读取政策原文…</Loading>}
     {state.kind === 'error' && <Problem>{state.error}</Problem>}
-    {state.kind === 'ready' && <DocumentView data={state.value} session={session} target={target} />}
+    {state.kind === 'ready' && <DocumentView data={state.value} session={session} target={target} asOf={asOf} />}
   </Modal>
 }
 
-function DocumentView({ data, session, target }: { data: Detail, session: Session, target: Target }) {
+function DocumentView({ data, session, target, asOf }: DocumentSelection & { data: Detail, session: Session }) {
   const doc = data.document
   if (doc.document_id !== target.document_id) return <Problem>文档编号不一致，请重新检索。</Problem>
   return <div className="reader">
-    <div className="split"><Version doc={doc} /><Download doc={doc} session={session} /></div>
+    <div className="split"><Version doc={doc} asOf={asOf} /><Download doc={doc} session={session} /></div>
     <h2>{doc.title}</h2>
     <p>{doc.document_number} · {validity(doc)}</p>
     <dl className="pairs">
+      <dt>判定日期</dt><dd>{asOf}</dd>
+      <dt>版本状态</dt><dd>{status[doc.status]}</dd>
       <dt>办理事项</dt><dd>{doc.service_item}</dd>
       <dt>适用范围</dt><dd>{doc.region} · {doc.applicable_object}</dd>
       <dt>系列编号</dt><dd>{doc.document_family_id}</dd>

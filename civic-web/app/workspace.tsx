@@ -2,7 +2,7 @@
 
 import { useEffect, useState, type FormEvent } from 'react'
 import { data, message } from '../lib/api'
-import { profile, type Session, type Target } from '../lib/schema'
+import { profile, type DocumentSelection, type Session } from '../lib/schema'
 import { Icon } from './icons'
 import { Modal, Problem, useAction } from './controls'
 import Consultation from './consultation'
@@ -54,7 +54,7 @@ function Desk({ identity, setIdentity }: { identity: Identity, setIdentity: (val
   const session = identity === 'expired' ? null : identity
   const [view, setView] = useState<View>('ask')
   const [login, setLogin] = useState(false)
-  const [target, inspect] = useState<Target | null>(null)
+  const [selection, inspect] = useState<DocumentSelection | null>(null)
 
   function selectPage(page: View) {
     setView(page)
@@ -96,7 +96,7 @@ function Desk({ identity, setIdentity }: { identity: Identity, setIdentity: (val
     </footer>
     {login && <Login close={() => setLogin(false)}
       onLogin={(token, canPublish) => setIdentity({ token, canPublish, expire: () => setIdentity('expired') })} />}
-    {target && <Reader session={session} target={target} close={() => inspect(null)} />}
+    {selection && <Reader session={session} {...selection} close={() => inspect(null)} />}
   </div>
 }
 

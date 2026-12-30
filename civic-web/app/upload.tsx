@@ -16,7 +16,8 @@ function Receipt({ result, inspect }: { result: Submission, inspect: OpenDocumen
     {result.warnings.map(warning => <p key={warning}>{warning}</p>)}
     {result.needs_review
       ? <p>文档尚未进入检索。请检查原件，待解析问题解决后重新解析。</p>
-      : <button className="secondary" onClick={() => inspect(result.document)}>查看解析结果<Icon name="arrow" /></button>}
+      : <button className="secondary" onClick={() => inspect({ target: result.document, asOf: demoDay })}>
+        查看解析结果<Icon name="arrow" /></button>}
   </section>
 }
 
