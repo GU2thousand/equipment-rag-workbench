@@ -131,3 +131,10 @@ def test_rewrite_may_rephrase_an_attribute_within_the_same_bound():
     query = Query(question="X63的噪音是否在40 dB以内？", domain="equipment")
     plan = understand(query, (), Options())
     assert plan.variants == (query.question, "X63的噪声是否在40dB以内?")
+
+
+def test_date_conflict_prompt_identifies_the_filter_to_change(bench):
+    result = bench.ask(Query(question="不要用昨天的政策，" + QUESTION, as_of=YESTERDAY))
+    assert result.answer.reason_code == "AMBIGUOUS_SCOPE"
+    assert "日期" in result.answer.answer
+    assert not result.retrieval.candidates and not result.answer.claims

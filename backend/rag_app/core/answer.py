@@ -38,7 +38,7 @@ _CLARIFICATIONS = {
     "MISSING_TIME": "请补充要查询的政策日期。",
     "MISSING_PARAMETER": "请补充计算所需的核定费用或受理日期。",
     "AMBIGUOUS_SOURCE": "请确认要查询的文件和具体位置。",
-    "AMBIGUOUS_SCOPE": "请确认办理地区、事项和适用对象。",
+    "AMBIGUOUS_SCOPE": "请确认办理日期、地区、事项和适用对象。",
 }
 _REFUSALS = {
     "UNCOVERED": "知识库缺少足以回答此问题的依据。",

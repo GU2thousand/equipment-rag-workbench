@@ -52,6 +52,8 @@ def test_one_fact_can_be_supported_by_two_sources(rendered):
     [
         ("clarify", "AMBIGUOUS_SOURCE", "请确认要查询的文件和具体位置。", True),
         ("clarify", "AMBIGUOUS_SCOPE", "请确认办理地区、事项和适用对象。", True),
+        ("clarify", "AMBIGUOUS_SCOPE", "请确认办理日期、地区、事项和适用对象。", True),
+        ("clarify", "AMBIGUOUS_SCOPE", "请确认办理日期、地区、事项和适用对象。明天自动生效。", False),
         ("clarify", "MISSING_REGION", "请补充办理区县。", True),
         (
             "clarify",
