@@ -1,0 +1,19 @@
+{
+  "name": "civic-browser-checks",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "test": "playwright test",
+    "lighthouse": "node lighthouse.mjs"
+  },
+  "dependencies": {
+    "@playwright/test": "1.61.1"
+  },
+  "devDependencies": {
+    "lighthouse": "13.9.1"
+  }
+}

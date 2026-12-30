@@ -1,0 +1,15 @@
+{
+  "profile": "equipment-final",
+  "chunk": {"window": 600, "overlap": 100},
+  "embedding": {"model": "text-embedding-v4", "dimension": 1024},
+  "index": {"index_type": "FLAT", "metric_type": "COSINE"},
+  "bm25": {"k1": 1.2, "b": 0.75},
+  "rrf_k": 60,
+  "environment": {
+    "RETRIEVAL_MODE": "hybrid",
+    "RERANK_ENABLED": "0",
+    "TOP_K": "10",
+    "FINAL_K": "5",
+    "CONTEXT_MAX_CHARS": "6000"
+  }
+}

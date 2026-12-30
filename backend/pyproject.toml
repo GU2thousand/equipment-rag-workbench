@@ -10,10 +10,14 @@ dependencies = [
     "alibabacloud-tea-openapi>=0.4.8",
     "beautifulsoup4>=4.15.0",
     "fastapi>=0.165.0",
+    "graphql-core>=3.2,<3.4",
     "httpx>=0.29.0",
     "lxml>=6.2.0",
+    "numpy>=2,<3",
     "openpyxl>=3.1.5",
+    "pdfplumber>=0.11,<1",
     "pillow>=13.0.0",
+    "psycopg[binary]>=3.2,<4",
     "pydantic-settings>=2.16.3",
     "pymilvus>=3.0.3",
     "pypdf>=7.2.0",
@@ -21,10 +25,17 @@ dependencies = [
     "python-dotenv>=1.2.4",
     "python-multipart>=0.0.34",
     "python-pptx>=1.0.2",
+    "redis>=5,<9",
+    "reportlab>=4.2,<5",
     "uvicorn[standard]>=0.54.0",
 ]
 
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",
+    "ruff>=0.17.8",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".."]
