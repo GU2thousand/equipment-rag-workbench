@@ -34,6 +34,9 @@ def bench():
 
 @pytest.mark.parametrize(("phrase", "filters"), [
     ("不要查现行政策", {}), ("不要按今天的政策", {}), ("当前政策不用查", {}),
+    ("不要用今天的政策", {}), ("别用今年的规定", {}), ("只用历史版本", {}),
+    ("不要使用现行规定", {}), ("不用依据最新政策", {}), ("今天的政策不要用", {}),
+    ("不要适用去年12月的规定", {"as_of": YESTERDAY}),
     ("不查今年", {}), ("不要按昨天的政策", {"as_of": YESTERDAY}),
     ("不要查去年12月31日", {"as_of": YESTERDAY}), ("排除去年12月", {"as_of": YESTERDAY}),
     ("不要历史政策", {"as_of": YESTERDAY}), ("别查昨天，只看去年12月31日", {}),
@@ -63,6 +66,10 @@ def test_inconsistent_dates_stop_before_retrieval(bench, phrase, filters):
     ("只看历史政策", {"as_of": YESTERDAY}, YESTERDAY),
     ("不查去年11月及前天，只看昨天", {}, YESTERDAY),
     ("不要历史政策", {}, TODAY),
+    ("别用昨天的规定，只用今天", {}, TODAY),
+    ("不要使用今天的政策，只查昨天", {}, YESTERDAY),
+    ("别依据现行规定", {"as_of": YESTERDAY}, YESTERDAY),
+    ("仅使用现行规定", {}, TODAY),
     ("只看今日", {"as_of": TODAY}, TODAY),
 ])
 def test_allowed_day_keeps_its_own_evidence(bench, phrase, filters, expected):

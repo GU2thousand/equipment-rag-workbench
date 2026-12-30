@@ -124,7 +124,10 @@ _TIME_REFERENCE = (
     r"(?:的?(?:政策|文件|规定|规则|版本|标准))?"
 )
 _TIME_LIST = rf"{_TIME_REFERENCE}(?:\s*[和与及、或]\s*{_TIME_REFERENCE})*"
-_TIME_ACTION = rf"(?:{_LOOKUP}|参考|考虑|按照?|根据|采用|包含|包括|问|对比|比较|对照)"
+_TIME_ACTION = (
+    rf"(?:{_LOOKUP}|参考|考虑|按照?|根据|依据|依照|参照|遵循|[使适选采引沿套]?用|"
+    r"执行|包含|包括|问|对比|比较|对照)"
+)
 _ONLY_TIME = re.compile(rf"[只仅]限?\s*{_TIME_ACTION}?\s*{_TIME_LIST}")
 _EXCLUDED_TIME = re.compile(
     r"(?<![不没])(?:不(?:是|要|用|必|需(?:要)?|想|再)?|无[需须]|别|非|排除|忽略)\s*"
