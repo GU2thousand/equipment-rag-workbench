@@ -822,18 +822,22 @@ def test_comparison_prefix_cannot_override_a_conflicting_claim_object(subject):
 def test_continued_row_uses_the_physical_unit_header_on_the_first_page(layered):
     at = Locator(table_id="t", page_range=(1, 2), page_number=1)
     printed = ROW.headers[2]
-    headings = (*ROW.headers[:2], "事项 / " + printed if layered else printed, ROW.headers[3])
-    original = " | ".join(ROW.cells)
+    neighbor = f"复核{printed}"
+    headings = ("项目", neighbor, "事项 / " + printed if layered else printed, "材料")
+    cells = ("首次申请", "5", "5", "清单")
+    original = " | ".join(cells)
     row = ROW.model_copy(
         update={
             "locator": at.model_copy(update={"page_number": 2}),
             "headers": headings,
+            "cells": cells,
+            "units": ("", "工作日", "工作日", ""),
             "original_text": original,
             "text": " | ".join(headings) + "\n" + original,
         }
     )
     term = TERM.model_copy(update={"locator": row.locator, "original_quote": row.text})
-    raw = " | ".join(ROW.headers)
+    raw = f"项目 | {neighbor} | {printed} | 材料"
     header = Chunk(
         document=DOC,
         block_id="h",
@@ -842,7 +846,7 @@ def test_continued_row_uses_the_physical_unit_header_on_the_first_page(layered):
         text=raw,
         original_text=raw,
         headers=headings,
-        units=ROW.units,
+        units=row.units,
         locator=at,
     )
     case = dict(
@@ -875,10 +879,11 @@ def test_continued_row_uses_the_physical_unit_header_on_the_first_page(layered):
     assert correct["metrics"]["citation_support"]["denominator"] == 2
     assert correct["metrics"]["citation_completeness"]["denominator"] == 2
     assert check(include_row=False)["checks"]["supported"] == 0
-    misplaced = " | ".join((ROW.headers[0], printed, ROW.headers[1], ROW.headers[3]))
+    misplaced = f"项目 | {printed} | {neighbor} | 材料"
     for wrong in (
         check(unit="自然日"),
         check(object="受理条件"),
+        check(value=neighbor, text=f"表头为“{neighbor}”。"),
         check(value="申请材料"),
         check(text=f"表头为“{printed}”。免审。"),
         check(header.model_copy(update={"original_text": "隐藏表头"})),
