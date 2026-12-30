@@ -96,6 +96,6 @@ The default setup uses dense retrieval. To try hybrid retrieval, start the backe
 
 The evaluation runner accepts your own JSONL cases and expects a local `reports/corpus-manifest.json` snapshot. Keep the same cases and snapshot when comparing runs. See `tools/run_evaluation.py --help`.
 
-Backend checks run with `uv run python -m pytest -q` from `backend`. Frontend checks run with `npx vitest run` and `npm run build` from `frontend`.
+Backend unit and regression checks run with `uv run python -m pytest -q` from `backend`. The separate `backend/integration` suite uses the dedicated services described in [the persistence guide](#verify-the-demo-with-persistence). Frontend checks run with `npx vitest run` and `npm run build` from `frontend`.
 
 [Project architecture](docs/architecture.md)
