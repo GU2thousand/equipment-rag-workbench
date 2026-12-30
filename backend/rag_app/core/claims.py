@@ -8,6 +8,7 @@ from decimal import Decimal
 from itertools import pairwise
 
 from ..source_claims import figure_ids, normalized, numbers
+from .chunking import row_labels
 from .dictionaries import ATTRIBUTES, CIVIC_COMPLETION, ROWS, UNITS, aliases
 from .eligibility import eligible_on, valid_on
 from .models import Chunk, Claim, Document, Evidence, Plan
@@ -121,6 +122,7 @@ def _members(item: Evidence, plan: Plan) -> tuple[Chunk, ...]:
         if c.document == item.chunk.document and c.parent_id == item.chunk.parent_id
         and (c == item.chunk or c.parent_id) and c.text.strip()
         and _in_scope(plan, c.document, c) and not _INSTRUCTION.search(normalized(c.text))
+        and not (c.locator.sheet_name and _INSTRUCTION.search(normalized(" | ".join(c.headers))))
     )
     return allowed if expanded or len(allowed) == len(members) else ()
 
@@ -173,19 +175,22 @@ def origins(plan: Plan, context: tuple[Evidence, ...], allowed: tuple[Document, 
     return tuple(result)
 
 
-def _row_quote(chunk: Chunk) -> str:
-    if chunk.char_range is not None or chunk.printed_header is not None:
-        header = " | ".join(chunk.headers)
+def _row_quote(chunk: Chunk, headers: tuple[str, ...]) -> str:
+    if chunk.char_range is not None or chunk.printed_header is not None or headers != chunk.headers:
+        header = " | ".join(headers)
         row = " | ".join(chunk.cells)
         if (chunk.original_text != row or chunk.char_range != (0, len(row))
                 or chunk.text != "\n".join((header, row, *chunk.footnotes))):
+            return ""
+        if chunk.locator.sheet_name and (not chunk.locator.table_id or not chunk.locator.row
+                                         or chunk.printed_header != header):
             return ""
         return f"{header}\n{row}" if header == chunk.printed_header else row
     lines = chunk.text.splitlines(keepends=True)
     for header, row in pairwise(lines):
         labels = tuple(re.split(r"\s*(?:\||\t)\s*", header.strip().strip("|").strip()))
         values = tuple(s.strip() for s in re.split(r"\||\t", row.strip().strip("|")))
-        if (labels == chunk.headers and values == chunk.cells
+        if (labels == headers and values == chunk.cells
                 and (not chunk.original_text or row.strip() in chunk.original_text.splitlines())):
             return (header + row).strip()
     return ""
@@ -285,14 +290,15 @@ def with_unit_headers(claims: list[Claim], sources: tuple[Origin, ...]) -> tuple
 
 def _table(origin: Origin, plan: Plan) -> Iterator[Claim]:
     chunk = origin.chunk
-    if len(chunk.headers) != len(chunk.cells) or len(set(chunk.headers)) != len(chunk.headers):
+    headers = row_labels(chunk)
+    if len(headers) != len(chunk.cells) or len(set(headers)) != len(headers):
         return
     if chunk.units and len(chunk.units) != len(chunk.cells):
         return
-    quote = _row_quote(chunk)
+    quote = _row_quote(chunk, headers)
     if not quote:
         return
-    subject_index = next((i for i, name in enumerate(chunk.headers) if "型号" in name), 0)
+    subject_index = next((i for i, name in enumerate(headers) if "型号" in name), 0)
     subject = chunk.cells[subject_index]
     if not subject or (plan.models and normalized(subject).upper() not in plan.models):
         return
@@ -300,10 +306,12 @@ def _table(origin: Origin, plan: Plan) -> Iterator[Claim]:
         subject = _ROW_NAMES.get(subject, subject)
     if (rows := plan.entities.get("row")) and subject not in rows:
         return
-    for i, (header, cell) in enumerate(zip(chunk.headers, chunk.cells, strict=True)):
+    for i, (header, cell) in enumerate(zip(headers, chunk.cells, strict=True)):
         if i == subject_index:
             continue
         column = _column(header, chunk.units[i] if chunk.units else "", cell)
+        if headers != chunk.headers and column != _column(header, "", cell):
+            continue
         if column:
             attribute, value, unit = column
             field = _TERMS[plan.query.domain].get(attribute, attribute)

@@ -153,6 +153,12 @@ def _header_key(block: Block) -> tuple:
             block.table_title, block.headers, block.units)
 
 
+def row_labels(row: Block | Chunk) -> tuple[str, ...]:
+    if row.locator.sheet_name:
+        return tuple(label.rsplit(" / ", 1)[-1] for label in row.headers)
+    return row.headers
+
+
 def chunks(parsed: Parsed, strategy: str = "title", *, parent_limit: int = 1800) -> tuple[Chunk, ...]:
     if strategy not in {"window", "row", "parent", "title", "summary", "questions"} or parent_limit <= 0:
         raise ValueError("invalid strategy or parent budget")
@@ -173,13 +179,19 @@ def chunks(parsed: Parsed, strategy: str = "title", *, parent_limit: int = 1800)
             parent = _id(namespace, first.block_id, offset, parent_limit) if strategy != "row" else None
             for block, start, stop in members:
                 original = block.original_text[start:stop]
-                text = original
+                text = searchable = original
                 repeated_units = ()
                 printed_header = None
                 at = block.locator
                 if block.cells:
-                    text = "\n".join((" | ".join(block.headers), original, *block.footnotes))
+                    text = searchable = "\n".join((" | ".join(block.headers), original, *block.footnotes))
                     header = physical_headers.get(_header_key(block))
+                    if header and at.sheet_name:
+                        if (header.locator.row and at.row and header.locator.row < at.row
+                                and header.cells == row_labels(block)):
+                            text = "\n".join((header.original_text, original, *block.footnotes))
+                        else:
+                            header = None
                     printed_header = header.original_text if header else ""
                     if header and at.page_range and at.page_number and at.page_number > at.page_range[0]:
                         repeated_units = tuple(map(unit, header.cells))
@@ -187,7 +199,7 @@ def chunks(parsed: Parsed, strategy: str = "title", *, parent_limit: int = 1800)
                     document=doc, chunk_id=_id(namespace, parent, block.block_id, start, stop),
                     block_id=block.block_id, locator=block.locator, parent_id=parent,
                     parent_text=body if parent else "", char_range=(start, stop), text=text,
-                    search_text=_search(doc, block, text, strategy), heading_path=block.heading_path,
+                    search_text=_search(doc, block, searchable, strategy), heading_path=block.heading_path,
                     section_path=block.section_path, footnotes=block.footnotes, headers=block.headers,
                     cells=block.cells, units=block.units, repeated_units=repeated_units,
                     printed_header=printed_header, table_title=block.table_title,

@@ -8,6 +8,7 @@ from collections import Counter
 from collections.abc import Iterator, Mapping
 
 from rag_app.core.calculations import CalculationError, compute
+from rag_app.core.chunking import row_labels
 from rag_app.core.dictionaries import CIVIC, EQUIPMENT, ROWS, aliases
 from rag_app.core.models import Chunk, Claim, Locator, Plan, Result
 from rag_app.core.selection import child_only, compact_table, in_scope
@@ -105,17 +106,11 @@ def _contains(text: str, part: str, *, check_polarity: bool = False) -> bool:
     return all(not NEGATION.search(text[: m.start()]) for m in matches)
 
 
-def _column_headers(chunk: Chunk) -> tuple[str, ...]:
-    if chunk.locator.sheet_name:
-        return tuple(name.rsplit(" / ", 1)[-1] for name in chunk.headers)
-    return chunk.headers
-
-
 def _separate_header(chunk: Chunk) -> bool:
     return bool(
         chunk.cells
         and (chunk.printed_header is not None or chunk.char_range is not None)
-        and chunk.printed_header != " | ".join(_column_headers(chunk))
+        and chunk.printed_header != " | ".join(row_labels(chunk))
     )
 
 
@@ -279,7 +274,7 @@ def _table_support(claim: Claim, chunk: Chunk, quote: str, text: str) -> bool:
     value = _facts(claim.value)
     unit = _normalize(claim.unit)
     attribute = _normalize(claim.attribute)
-    headers = _column_headers(chunk)
+    headers = row_labels(chunk)
     if len(set(headers)) != len(headers):
         return False
     subject = _normalize(next((c for h, c in zip(headers, chunk.cells) if "型号" in h), chunk.cells[0]))
