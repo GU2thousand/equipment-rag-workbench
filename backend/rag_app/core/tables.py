@@ -48,6 +48,25 @@ def _label(header: str) -> str:
     return re.sub(r"\s+", "", normalize(_UNIT.sub("", header))).casefold()
 
 
+def _terms(value: str) -> set[str]:
+    """Compare whole values and overlapping Chinese character pairs."""
+    if not value:
+        return set()
+    if re.fullmatch(r"[\u4e00-\u9fff]{2}", value):
+        return {value, value[-1]}
+    return {value, *re.findall(r"(?=([\u4e00-\u9fff]{2}))", value)}
+
+
+def _matching_columns(left: tuple[str, ...], right: tuple[str, ...]) -> int:
+    return sum(bool(_terms(a) & _terms(b)) for a, b in zip(left, right))
+
+
+def _linked_cells(row: tuple[str, ...]) -> bool:
+    """Check whether a term ending one field starts another in the same row."""
+    starts = {value[:2] for value in row}
+    return any(value[-2:] in starts and value[:2] != value[-2:] for value in row)
+
+
 def is_caption(text: str) -> bool:
     return len(text) <= 120 and bool(_CAPTION.fullmatch(text.strip()))
 
@@ -109,7 +128,8 @@ class _Table:
     notes: list[str] = field(default_factory=list)
     note_page: int | None = None
 
-    def matches_data(self, values: tuple[str, ...]) -> bool:
+    def matches_data(self, rows: list[tuple[str, ...]]) -> bool:
+        values = rows[0]
         labels = tuple(map(_label, self.headers))
         candidates = tuple(map(_label, values))
         if any(v in labels for v in candidates) or any(map(unit, values)):
@@ -119,14 +139,22 @@ class _Table:
             return all(_NUMBER.fullmatch(values[i]) for i in numeric)
         if sum(value.endswith(_COLUMN_SUFFIXES) for value in candidates) >= 2:
             return False
-        return all(
-            value and header not in value
-            and (len(value) == len(sample) or abs(len(value) - len(sample)) < abs(len(value) - len(header)))
-            for header, sample, value in zip(labels, map(_label, self.last_row), candidates)
-        )
+        if any(not value or label in value for label, value in zip(labels, candidates)):
+            return False
+        prior = tuple(map(_label, self.last_row))
+        following = tuple(map(_label, rows[1])) if len(rows) > 1 else ()
+        if prior == labels or any(_NUMBER.fullmatch(v) for v in (*candidates, *following)):
+            return False
+        matches = _matching_columns(prior, candidates)
+        if not matches:
+            return bool(_matching_columns(prior, following)) and _linked_cells(candidates)
+        if matches > 1 or not following or _matching_columns(candidates, following) or _linked_cells(following):
+            return True
+        lengths = tuple(map(len, prior))
+        return len(set(lengths)) > 1 and lengths == tuple(map(len, candidates)) == tuple(map(len, following))
 
     def continuation(self, page: int | None, title: str, positions: tuple[float, ...],
-                     headers: tuple[str, ...]) -> int | None:
+                     headers: tuple[str, ...], rows: list[tuple[str, ...]]) -> int | None:
         if not self.last_page or page != self.last_page + 1 or len(headers) != len(self.headers):
             return None
         if (not positions or len(positions) != len(self.positions)
@@ -148,7 +176,7 @@ class _Table:
         if all(_label(a) == _label(b) and (not unit(b) or unit(a) == unit(b))
                for a, b in zip(self.headers, headers)):
             return 1
-        if marker and current[2] and name and self.matches_data(headers):
+        if marker and current[2] and name and headers == rows[0] and self.matches_data(rows):
             return 0
         return None
 
@@ -221,7 +249,7 @@ class Layout:
             raise ValueError("oversized header")
         page = at.page_number
         table = self._previous
-        mode = table.continuation(page, title, positions, headers) if table else None
+        mode = table.continuation(page, title, positions, headers, rows) if table else None
         if mode is None:
             table = _Table(f"t{len(self.tables)}", title, at, positions, headers, page, rows[-1])
             self.tables[table.id] = table

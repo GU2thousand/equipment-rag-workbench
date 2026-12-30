@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .models import Block, Document, Locator, Parsed
 from .tables import FOOTNOTE, MAX_CELLS, MAX_CHARS, Layout, continues_note, expand
 
-PARSER_VERSION = "native-v5"
+PARSER_VERSION = "native-v6"
 MAX_BYTES = 16 * 1024 * 1024
 MIN_CONFIDENCE = 0.8
 
