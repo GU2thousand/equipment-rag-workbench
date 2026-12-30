@@ -2,6 +2,7 @@
 
 import re
 
+BIGRAM = re.compile(r"(?=([\u3400-\u9fff]{2}))")
 CIVIC_COMPLETION = re.compile(r"\d+个?工作日(?:内)?办结")
 CIVIC_TOPICS = {"现金兑换": ("兑换现金", "兑成现金", "换成现金", "换现金", "换成钱", "换钱")}
 

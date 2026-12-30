@@ -12,6 +12,7 @@ from .chunking import row_labels
 from .dictionaries import ATTRIBUTES, CIVIC_COMPLETION, ROWS, UNITS, aliases
 from .eligibility import eligible_on, valid_on
 from .models import Chunk, Claim, Document, Evidence, Plan
+from .query import equipment_request
 from .selection import compact_table
 from .tables import FOOTNOTE
 
@@ -429,7 +430,7 @@ def facts(origin: Origin, plan: Plan, *, continues: Callable[[str, str], bool] |
             and (not chunk.original_text or chunk.text == chunk.original_text)):
         yield origin.claim("note", chunk.text, doc.service_item, "例外", value=chunk.text)
         return
-    targets = equipment_subjects(plan.query.question)
+    targets = equipment_subjects(equipment_request(plan))
     context = set()
     for i, sentence in enumerate(_sentences(chunk.text, continues)):
         quote = sentence.strip()

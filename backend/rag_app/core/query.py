@@ -253,7 +253,7 @@ def _sources(text: str, catalog: _Sources, entities: _Entities) -> tuple[tuple[s
                 numbers.append(doc.document_number)
             elif not direct:
                 name = doc.filename if _FILE.fullmatch(key) else doc.title
-                if doc.domain == "civic" and key != _normalize(name).casefold():
+                if key != _normalize(name).casefold():
                     nicknames.extend(a for a in doc.aliases if _normalize(a).casefold() == key)
                 else:
                     names.append(name)
@@ -313,6 +313,18 @@ def _dates(text: str, entities: _Entities, today: date | None) -> tuple[tuple[da
     entities["year"] = _unique(years)
     entities["month"] = _unique(months)
     return tuple(dict.fromkeys(days)), False
+
+
+def equipment_request(plan: Plan) -> str:
+    question = plan.query.question
+    if plan.query.domain != "equipment" or not plan.sources:
+        return question
+    names = _pattern(
+        _normalize(value) for key in ("document_name", "document_alias", "document_number", "document_id")
+        for value in plan.entities.get(key, ()) if value
+    )
+    body = _TITLE.sub(" ", _normalize(question))
+    return re.sub(names, " ", body, flags=re.IGNORECASE) if names else body
 
 
 def _extract(text: str, domain: Domain, scopes: _Scopes) -> tuple[_Entities, str]:

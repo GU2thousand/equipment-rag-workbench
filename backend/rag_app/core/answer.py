@@ -22,8 +22,9 @@ from .claims import (
     supported,
     with_unit_headers,
 )
-from .dictionaries import ATTRIBUTES, CIVIC_TOPICS, OBJECTS, ROWS, aliases
+from .dictionaries import ATTRIBUTES, BIGRAM, CIVIC_TOPICS, OBJECTS, ROWS, aliases
 from .eligibility import valid_on
+from .equipment import filing_claims, topic_claims
 from .models import Answer, Chunk, Claim, Document, Evidence, Options, Plan
 from .procedures import (
     OPERATING,
@@ -33,6 +34,7 @@ from .procedures import (
     prohibits_running_for_records,
 )
 from .provider import StreamAdapter
+from .query import equipment_request
 
 SemanticVerifier = Callable[[Claim, Chunk, Plan], bool]
 
@@ -91,7 +93,6 @@ _CIVIC_REQUEST = re.compile(
     r"如何|哪些|是否|什么|申请|办理|有关|需要|规定|可以|多少|受理|能否|能不能|要求|申报|政策|"
     r"工作日|提交|指南|当前|现在|现行|有效|依据|根据|首次|材料|例外|情况|脚注|第\d+[页张]"
 )
-_BIGRAM = re.compile(r"(?=([\u3400-\u9fff]{2}))")
 _TOPICS = aliases(CIVIC_TOPICS)
 _ILLUSTRATION = re.compile(
     r"例如|举例|案例|示例|工单(?:号|编号)?\s*[:：]?\s*[A-Za-z0-9]"
@@ -145,7 +146,7 @@ def _render(claims: tuple[Claim, ...]) -> str:
 
 
 def _safety(plan: Plan) -> bool:
-    question = plan.query.question
+    question = equipment_request(plan)
     return (
         plan.query.domain == "equipment"
         and bool(_HAZARD.search(question))
@@ -174,8 +175,7 @@ def _fields(claim: Claim, plan: Plan) -> set[str]:
 
 
 def _specific_matches(candidates: list[Claim], plan: Plan) -> set[str]:
-    """For unclassified requests, look for the topic in the value, not a row or column label."""
-    question = plan.query.question
+    question = equipment_request(plan)
     scope = {plan.query.region, plan.query.applicable_object, plan.query.service_item, *plan.models}
     if plan.query.domain == "civic":
         scope.update(aliases(ROWS))
@@ -199,18 +199,16 @@ def _specific_matches(candidates: list[Claim], plan: Plan) -> set[str]:
                 if c.support == "extractive" and (match := entry.fullmatch(c.original_quote))
             }
             return set(meanings) if len(set(meanings.values())) == 1 else set()
-        terms = set(_BIGRAM.findall(question))
-        terms.difference_update({"如何", "哪些", "是否", "什么", "申请", "办理", "有关", "需要", "规定", "可以", "多少"})
-        return {c.claim_id for c in candidates if any(term in c.text for term in terms)}
+        return topic_claims(candidates, question, plan)
     topics = {term for phrase, term in _TOPICS.items() if phrase in question}
-    terms = set(_BIGRAM.findall(_CIVIC_REQUEST.sub(" ", question)))
+    terms = set(BIGRAM.findall(_CIVIC_REQUEST.sub(" ", question)))
     matches = {}
     best = {}
     for claim in candidates:
         content = claim.value if claim.support == "table" else claim.original_quote
         if topics and not topics.issubset(term for phrase, term in _TOPICS.items() if phrase in content):
             continue
-        score = len(topics) + len(terms.intersection(_BIGRAM.findall(_CIVIC_REQUEST.sub(" ", content))))
+        score = len(topics) + len(terms.intersection(BIGRAM.findall(_CIVIC_REQUEST.sub(" ", content))))
         if score:
             key = claim.document_id, claim.effective_date
             matches[claim.claim_id] = key, score
@@ -332,11 +330,7 @@ def _select(plan: Plan, sources: tuple[Origin, ...]) -> tuple[Claim, ...]:
             exceptions[key] = claim
         relevant = bool(fields & required)
         if not required:
-            relevant = (
-                (plan.query.domain == "equipment" and (plan.models or "table" in plan.intents)
-                 and claim.support == "table")
-                or claim.claim_id in matches
-            )
+            relevant = claim.claim_id in matches
         if calculation and claim.support == "table" and "办理时限" in fields:
             relevant = bool(rows and "deadline" in plan.intents)
         if rows and fields & _ROW_FIELDS and claim.object not in rows and not calculation:
@@ -367,6 +361,8 @@ def _select(plan: Plan, sources: tuple[Origin, ...]) -> tuple[Claim, ...]:
             not _priority(c.text), not bool(_PRIORITY.search(c.text)),
             c.locator.page_number or 0, c.locator.block_index or 0,
         ))
+    elif plan.query.domain == "equipment" and required and required <= {"服务材料", "凭证"}:
+        claims = filing_claims(claims, equipment_request(plan))
     elif required & {"保修", "标准期限", "起算点", "延保"} and not _ILLUSTRATION.search(plan.query.question):
         claims = _prefer_rules(claims, plan)
     return with_unit_headers(claims, sources)
@@ -458,7 +454,7 @@ def _coverage(plan: Plan, claims: tuple[Claim, ...], sources: tuple[Origin, ...]
     days = plan.query.compare_dates or (plan.query.as_of or today,)
     fields = [(c, _fields(c, plan)) for c in claims if c.support != "calculation" and c.attribute != "表头单位"]
     equipment = plan.query.domain == "equipment"
-    objects = equipment_subjects(plan.query.question) if equipment else set()
+    objects = equipment_subjects(equipment_request(plan)) if equipment else set()
     if objects:
         for day in days:
             mentioned = set().union(*(equipment_subjects(c.original_quote)
