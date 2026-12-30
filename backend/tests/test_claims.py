@@ -244,3 +244,39 @@ def test_location_for_an_exception_does_not_change_the_original_row_location(fie
     assert answer(plan, table_context(initial, misplaced)).reason_code == "UNCOVERED"
     second = initial.model_copy(update={"locator": note.locator})
     assert answer(plan, table_context(second)).reason_code == "UNCOVERED"
+
+
+def test_unrelated_table_note_cannot_replace_or_expand_the_row_exceptions():
+    note = physical_member("note", NOTE, 1)
+    other = physical_member("other-note", "注：七月暂停续期。", 2)
+    other = other.model_copy(update={"locator": Locator(page_number=2, table_id="unrelated")})
+    result = answer(context=table_context(TARGET, note, other))
+    assert result.verified and {c.chunk_id for c in result.claims} == {"target", "note"}
+    assert "暂停续期" not in result.answer
+
+
+def test_a_footnote_cannot_supply_a_missing_material_column():
+    note = physical_member("note", "注：异地申请须提交身份证明。", 2)
+    target = TARGET.model_copy(update={
+        "headers": TARGET.headers[:-1], "cells": TARGET.cells[:-1], "units": TARGET.units[:-1],
+        "text": "事项 | 办理时限（工作日）\n首次申请 | 6\n" + note.text,
+        "original_text": "首次申请 | 6", "footnotes": (note.text,),
+    })
+    assert answer(context=table_context(target, note)).reason_code == "UNCOVERED"
+
+
+def test_pinned_exception_query_requires_the_note_on_that_page():
+    pinned = PLAN.model_copy(update={
+        "query": PLAN.query.model_copy(update={"page_number": 2}),
+        "required": ("办理时限", "例外"),
+    })
+    assert answer(pinned, table_context(TARGET, physical_member("n1", NOTE, 1))).reason_code == "UNCOVERED"
+    result = answer(pinned, table_context(TARGET, physical_member("n2", NOTE, 2)))
+    assert result.verified and {c.chunk_id for c in result.claims} == {"target", "n2"}
+
+
+def test_row_alias_matches_without_changing_the_printed_label():
+    initial = row("初次申请", "alias", 1, "4", "复核图")
+    result = answer(context=table_context(initial, OTHER))
+    assert result.verified and "初次申请" in result.answer and "续期" not in result.answer
+    assert any(c.original_quote.endswith("初次申请 | 4 | 复核图") for c in result.claims)

@@ -652,3 +652,10 @@ def test_passive_acceptance_and_unspecified_deadline_missing_basis():
     assert full.entities["accepted_on"] == ("2025-05-03",) and not full.clarify
     assert "deadline" in full.intents
     assert ask("溪北个人棚备截止日期是哪一天？", (civic(),)).clarify == "MISSING_PARAMETER"
+
+
+def test_waiting_for_service_and_meeting_a_duration_requirement_are_distinct():
+    for phrase in ("受理后要等多久才行", "办理需要多久才行"):
+        assert ask("溪北个人棚备" + phrase, (civic(),)).required == ("办理时限",)
+    for phrase in ("备案满多久才行", "要求展示几件样品"):
+        assert ask("溪北个人棚备" + phrase, (civic(),)).required == ("受理条件",)

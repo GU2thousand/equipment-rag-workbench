@@ -458,3 +458,16 @@ def test_every_requested_scope_must_supply_each_field(dimension):
     result = ask(request, *partial, evidence(OLD_TEXT, first, "c3"), evidence("申请材料为展位单。", second, "c4"))
     assert result.verified and f"{left}，申请材料为场地证明。" in result.answer
     assert f"{right}，申请材料为展位单。" in result.answer and f"{right}，{CURRENT_TEXT}" in result.answer
+
+
+def test_general_rule_does_not_join_a_comparison_of_named_districts():
+    left, right = "晴湖区", "星河区"
+    request = plan("晴湖区和星河区的时限分别是多少？", entities={"region": (left, right)})
+    first = CURRENT.model_copy(update={"region": left})
+    second = CURRENT.model_copy(update={"region": right, "document_id": "other"})
+    city = CURRENT.model_copy(update={"region": "市级", "document_id": "general"})
+    broad = evidence("办理时限为20个工作日。", city, "c3")
+    result = ask(request, broad, evidence(CURRENT_TEXT, first), evidence(OLD_TEXT, second, "c2"))
+    assert result.verified and "20个工作日" not in result.answer
+    assert ask(request, broad, evidence(CURRENT_TEXT, first)).reason_code == "UNCOVERED"
+    assert ask(plan(query=Query(question="晴湖区的办理时限？", region=left)), broad).verified
