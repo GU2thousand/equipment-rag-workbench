@@ -280,7 +280,12 @@ def parse_document(document: Document, data: bytes, *, cache_dir: Path | None = 
     except Exception as exc:
         raise ValueError("could not parse source") from exc
     blocked = not blocks or any(not w.startswith("unverified_formula:") for w in warnings)
-    result = Parsed(document=document, blocks=blocks, parser_version=PARSER_VERSION,
+    version = PARSER_VERSION
+    if kind == "xlsx" and warnings:
+        formula_sheets = {w.partition(":")[2] for w in warnings if w.startswith("unverified_formula:")}
+        if any(b.locator.sheet_name in formula_sheets for b in blocks):
+            version += "-xlsx-prose-v1"
+    result = Parsed(document=document, blocks=blocks, parser_version=version,
                     provider=engine if used else "native", warnings=warnings, needs_review=blocked)
     if cache and not warnings:
         content = _Content(blocks=blocks, provider=result.provider)

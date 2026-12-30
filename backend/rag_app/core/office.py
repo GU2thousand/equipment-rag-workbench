@@ -3,6 +3,7 @@
 import csv
 import re
 from io import BytesIO, StringIO
+from itertools import groupby
 from xml.etree.ElementTree import fromstring
 from zipfile import BadZipFile, ZipFile
 
@@ -153,6 +154,45 @@ def _display(cell) -> str:
     return str(cell.value).strip()
 
 
+def _isolated_prose(layout: Layout, sheet, width: int) -> None:
+    """Accept only blank-separated sections consisting entirely of full-width text rows."""
+    if width < 2:
+        return
+    occupied = set()
+    merged = {}
+    for area in sheet.merged_cells.ranges:
+        first, top, last, bottom = area.bounds
+        if top != bottom:
+            occupied.update(range(top, bottom + 1))
+        elif first == 1 and last == width:
+            merged[top] = str(area)
+    if not merged:
+        return
+    prose = {}
+    size = 0
+    for i, row in enumerate(sheet.iter_rows(), 1):
+        if any(c.data_type == "f" and not isinstance(c.value, str) for c in row):
+            return
+        if any(c.value is not None for c in row):
+            occupied.add(i)
+        anchor = row[0]
+        if i not in merged or anchor.data_type != "s" or not anchor.value:
+            continue
+        size += len(anchor.value)
+        if size > MAX_CHARS:
+            raise ValueError("oversized worksheet text")
+        value = anchor.value.strip()
+        if not value.startswith("=") and any(c.isalpha() for c in value):
+            prose[i] = value
+    for present, group in groupby(range(1, sheet.max_row + 1), occupied.__contains__):
+        if not present:
+            continue
+        numbers = tuple(group)
+        if all(i in prose for i in numbers):
+            for i in numbers:
+                layout.text(prose[i], Locator(sheet_name=sheet.title, row=i, cell_range=merged[i]))
+
+
 def _excel(layout: Layout, data: bytes) -> None:
     book = load_workbook(BytesIO(data), keep_links=False)
     try:
@@ -165,6 +205,7 @@ def _excel(layout: Layout, data: bytes) -> None:
                 raise ValueError("oversized workbook")
             if any(c.data_type == "f" for row in sheet.iter_rows() for c in row):
                 layout.warnings.append(f"unverified_formula:{sheet.title}")
+                _isolated_prose(layout, sheet, width)
                 continue
             values = [[_display(c) for c in row] for row in sheet.iter_rows()]
             groups, labels = set(), set()
