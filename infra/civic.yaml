@@ -1,0 +1,50 @@
+name: civickb
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: civic
+      POSTGRES_USER: civic
+      POSTGRES_PASSWORD: ${CIVIC_DB_PASSWORD:?Set a local database password}
+    ports:
+      - "127.0.0.1:${CIVIC_PG_PORT:-25439}:5432"
+    volumes:
+      - policies:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "civic", "-d", "civic"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "127.0.0.1:${CIVIC_CACHE_PORT:-26389}:6379"
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "64mb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  etcd:
+    extends:
+      file: compose.yaml
+      service: etcd
+    profiles: [vectors]
+  minio:
+    extends:
+      file: compose.yaml
+      service: minio
+    profiles: [vectors]
+  milvus:
+    extends:
+      file: compose.yaml
+      service: milvus
+    profiles: [vectors]
+    ports: !override
+      - "127.0.0.1:${CIVIC_VECTOR_PORT:-29539}:19530"
+      - "127.0.0.1:${CIVIC_VECTOR_HEALTH_PORT:-29099}:9091"
+volumes:
+  policies:
+  course_etcd:
+  course_minio:
+  course_milvus:
