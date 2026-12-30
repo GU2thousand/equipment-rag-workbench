@@ -59,21 +59,22 @@ def _ms(start: int) -> float:
 def _protocol() -> dict:
     root = Path(__file__).resolve().parents[1]
     modules = {
-        "evaluation": "__init__ civic_eval civic_stages civic_scoring civic_cases corpus_questions",
+        "evaluation": "__init__ civic_eval civic_stages civic_scoring civic_cases corpus_questions corpus_development corpus_heldout",
+        "backend/rag_app/parsers": "csv_parser",
         "backend/rag_app": "__init__ embedding hybrid indexing ledger rerank source_claims source_audit vectorstore",
         "backend/rag_app/core": (
             "__init__ answer calculations chunking claims corpus corpus_formats corpus_programs dictionaries "
             "eligibility equipment models office parsing pipeline procedures provider query retrieval selection tables vectors"
         ),
     }
-    sources = {}
+    sources = {path: _file_sha(root / path) for path in ("backend/pyproject.toml", "backend/uv.lock")}
     for folder, names in modules.items():
         for name in names.split():
             path = f"{folder}/{name}.py"
             sources[path] = _file_sha(root / path)
     packages = (
         "numpy", "pydantic", "pdfplumber", "openpyxl", "reportlab", "lxml", "python-docx", "python-pptx",
-        "httpx", "pymilvus", "pdfminer.six", "pypdfium2", "Pillow", "pydantic-core",
+        "httpx", "pymilvus", "pdfminer.six", "pypdfium2", "Pillow", "pydantic-core", "pypdf", "fastapi", "python-dotenv",
     )
     policy = {
         "day": DAY.isoformat(), "actor": "anonymous", "domain": "civic", "attempts": 1,

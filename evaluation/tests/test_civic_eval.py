@@ -67,12 +67,14 @@ def test_registered_controls():
 @pytest.fixture
 def provider_source(tmp_path, monkeypatch):
     root = Path(civic_eval.__file__).resolve().parents[1]
-    for folder in ("evaluation", "backend/rag_app", "backend/rag_app/core"):
+    for folder in ("evaluation", "backend/rag_app", "backend/rag_app/core", "backend/rag_app/parsers"):
         target = tmp_path / folder
         target.mkdir(parents=True)
         for module in (root / folder).glob("*.py"):
             if module.name != "provider.py":
                 (target / module.name).touch()
+    for file in ("pyproject.toml", "uv.lock"):
+        (tmp_path / "backend" / file).touch()
     monkeypatch.setattr(civic_eval, "__file__", str(tmp_path / "evaluation/civic_eval.py"))
     return tmp_path / "backend/rag_app/core/provider.py"
 
@@ -80,6 +82,7 @@ def provider_source(tmp_path, monkeypatch):
 @pytest.mark.parametrize("module", [
     "rag_app/core/procedures.py", "rag_app/core/equipment.py", "rag_app/core/__init__.py", "rag_app/__init__.py",
     "rag_app/embedding.py", "rag_app/rerank.py", "rag_app/vectorstore.py",
+    "rag_app/parsers/csv_parser.py", "pyproject.toml", "uv.lock",
 ])
 def test_transitive_import_changes_invalidate_the_lock(provider_source, module):
     provider_source.touch()
@@ -93,11 +96,18 @@ def test_transitive_import_changes_invalidate_the_lock(provider_source, module):
 
 
 def test_protocol_covers_the_modules_loaded_by_the_offline_entry_point():
-    check = """
+    check = r"""
 import sys
+from hashlib import sha256
 from pathlib import Path
 from evaluation import civic_eval
+from rag_app.core.models import Document
 
+raw = b"item,value\ndemo,1\n"
+doc = Document(document_id="demo", document_family_id="demo", document_number="test",
+               document_version="1", title="Synthetic", source_hash=sha256(raw).hexdigest(), filename="audit.csv")
+civic_eval.parse_document(doc, raw, retries=0)
+assert "rag_app.parsers.csv_parser" in sys.modules
 root = Path(civic_eval.__file__).resolve().parents[1]
 files = {Path(module.__file__).resolve().relative_to(root).as_posix()
          for name, module in sys.modules.copy().items()
@@ -105,6 +115,12 @@ files = {Path(module.__file__).resolve().relative_to(root).as_posix()
 assert files.issubset(civic_eval._protocol()['sources']), sorted(files - civic_eval._protocol()['sources'].keys())
 """
     subprocess.run([sys.executable, "-c", check], check=True)
+
+
+def test_protocol_covers_split_builders_and_parser_dependencies():
+    protocol = civic_eval._protocol()
+    assert {"evaluation/corpus_development.py", "evaluation/corpus_heldout.py"} <= protocol["sources"].keys()
+    assert {"pypdf", "fastapi", "python-dotenv"} <= protocol["dependencies"].keys()
 
 
 def test_protocol_requires_provider_source(provider_source):
