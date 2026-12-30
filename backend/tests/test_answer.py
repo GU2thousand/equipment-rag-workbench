@@ -471,3 +471,15 @@ def test_general_rule_does_not_join_a_comparison_of_named_districts():
     assert result.verified and "20个工作日" not in result.answer
     assert ask(request, broad, evidence(CURRENT_TEXT, first)).reason_code == "UNCOVERED"
     assert ask(plan(query=Query(question="晴湖区的办理时限？", region=left)), broad).verified
+
+
+@pytest.mark.parametrize("field", ["告警代码", "报警编号", "警报截图", "预警记录", "报警器序列号", "告警的代码"])
+def test_reporting_an_alarm_field_does_not_request_an_operating_procedure(field):
+    request = plan(f"{field}属于售后材料吗？", domain="equipment", required=("服务材料",))
+    filing = evidence(f"售后材料中需要登记{field}。", MANUAL)
+    restriction = evidence("不能为了补齐材料而重启控制台。", MANUAL, "c2")
+    stop = evidence("电机出现故障时先停止远程操作并向值班技术员报告。", MANUAL, "c3")
+    result = ask(request, filing, restriction, stop)
+    assert result.verified and result.citations == ("c1",)
+    assert {c.original_quote for c in result.claims} == {filing.text}
+    assert ask(request, restriction, stop).status == "refused"
