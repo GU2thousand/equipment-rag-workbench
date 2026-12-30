@@ -69,6 +69,17 @@ def test_group_weighted_recall_and_non_null_mrr(publish, omit):
     assert result["mrr5"] == 0.5
 
 
+def test_mrr_accepts_roundoff_from_accumulated_reciprocal_ranks(publish):
+    run, approved = publish
+    total = 0.0
+    for _ in range(80):
+        total += 1 / 3
+    recall = {"value": 1, "numerator": 80, "denominator": 80}
+    mrr = {"value": total / 80, "numerator": total, "denominator": 80}
+    assert run(recall, mrr, scores=[(1, 1 / 3)] * 80) == 0
+    assert json.loads(approved.read_bytes())["stages"][0]["mrr5"] == total / 80
+
+
 @pytest.mark.parametrize(
     ("recall", "mrr"),
     [
@@ -81,11 +92,13 @@ def test_group_weighted_recall_and_non_null_mrr(publish, omit):
         ({"denominator": 0, "numerator": 0}, {}),
         ({"denominator": "5"}, {}),
         ({}, {"numerator": 2, "denominator": 4}),
+        ({}, {"numerator": 0.5}),
         ({}, {"numerator": True}),
         ({}, {"numerator": -1}),
         ({}, {"numerator": float("nan")}),
         ({}, {"numerator": None}),
         ({}, {"denominator": 2.0}),
+        ({}, {"denominator": None}),
         ({}, {"denominator": 80}),
     ],
 )

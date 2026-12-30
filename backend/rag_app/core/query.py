@@ -36,9 +36,10 @@ _LATIN = re.compile(rf"({_UNIT_SYMBOL})|[a-zA-Z]+")
 _MODEL = re.compile(r"(?<![a-z0-9])(?:[a-z]+-?\d+[a-z0-9]*)(?:[-.][a-z0-9]+)*(?![a-z0-9])", re.IGNORECASE)
 _CODE = re.compile(r"(?<![a-z0-9])D\d{2}(?![a-z0-9])", re.IGNORECASE)
 _NUMBER = re.compile(r"[\[【(〔]\s*((?:19|20)\d\d)\s*[]】)〕]\s*(\d+)\s*号")
+_LOOKUP = r"(?:查[询阅]?|看)(?:一?下)?"
 _NUMBER_LEAD = re.compile(
-    r"(?:依据|根据|依照|按照|参照|参考|文号|文件|政策|关于|比较|对比|对照|查阅|查询|解读|"
-    r"按|据|问|查|看|见|从|在|与|和|或|及|跟|为|是)$"
+    rf"(?:请|麻烦)?(?:帮我)?(?:{_LOOKUP}|依据|根据|依照|按照|参照|参考|文号|文件|政策|关于|"
+    r"比较|对比|对照|解读|按|据|问|见|从|在|与|和|或|及|跟|为|是)$"
 )
 _TOPICS = aliases(CIVIC_TOPICS)
 _WORDS = {domain: aliases(terms) | _UNIT for domain, terms in ATTRIBUTES.items()}
@@ -118,12 +119,17 @@ _PAST = re.compile(
 )
 _CURRENT = re.compile(r"现行|最新|当前|现在|目前|今天|今日|新版|新政策")
 _TIME_LABEL = rf"(?:{_PAST.pattern}|{_CURRENT.pattern})"
-_TIME_REFERENCE = rf"(?:{_DATE.pattern}(?:\s*的?\s*{_TIME_LABEL})?|{_TIME_LABEL})"
+_TIME_REFERENCE = (
+    rf"(?:{_DATE.pattern}|{_TIME_LABEL})(?:\s*的?\s*{_TIME_LABEL})?"
+    r"(?:的?(?:政策|文件|规定|规则|版本|标准))?"
+)
+_TIME_LIST = rf"{_TIME_REFERENCE}(?:\s*[和与及、或]\s*{_TIME_REFERENCE})*"
+_TIME_ACTION = rf"(?:{_LOOKUP}|参考|考虑|按照?|根据|采用|包含|包括|问|对比|比较|对照)"
+_ONLY_TIME = re.compile(rf"[只仅]限?\s*{_TIME_ACTION}?\s*{_TIME_LIST}")
 _EXCLUDED_TIME = re.compile(
     r"(?<![不没])(?:不(?:是|要|用|必|需(?:要)?|想|再)?|无[需须]|别|非|排除|忽略)\s*"
-    r"(?:查(?:询)?|看|参考|考虑|按|采用|包含|包括|问|对比|比较|对照)?\s*"
-    rf"{_TIME_REFERENCE}|{_TIME_REFERENCE}\s*(?:不[要用必]|无[需须])"
-    r"(?:查询?|看|参考|考虑|对比|比较)(?=$|[\s,.;?!])"
+    rf"{_TIME_ACTION}?\s*{_TIME_LIST}|{_TIME_LIST}\s*都?(?:不[要用必]|无[需须])"
+    rf"{_TIME_ACTION}(?=$|[\s,.;?!])"
 )
 _CODE_JOIN = r"[a-zA-Z0-9][._-]?[a-zA-Z0-9]"
 _SCOPE = ("region", "service_item", "applicable_object")
@@ -221,8 +227,8 @@ def _sources(text: str, catalog: _Sources, entities: _Entities) -> tuple[tuple[s
         elif raw[0] != "《" and key in catalog:
             before = text[max(0, match.start() - 2):match.start()]
             after = text[match.end():match.end() + 2]
-            if (_NUMBER.search(raw) and not _NUMBER_LEAD.search(before)
-                    and (issuer := re.search(r"\w+$", text[:match.start()]))
+            if (_NUMBER.search(raw) and (issuer := re.search(r"\w+$", text[:match.start()]))
+                    and not _NUMBER_LEAD.search(issuer[0])
                     and not _district_prefix(issuer[0], catalog[key])):
                 unknown.append(issuer[0] + raw)
                 return " "
@@ -348,6 +354,38 @@ def _required(text: str, domain: Domain, services: tuple[str, ...] = ()) -> tupl
     return required
 
 
+def _time_limits(text: str, pattern: re.Pattern[str]) -> tuple[str, ...]:
+    return tuple(ref[0] for clause in pattern.finditer(text) for ref in re.finditer(_TIME_REFERENCE, clause[0]))
+
+
+def _time_conflict(query: Query, entities: _Entities, today: date | None) -> str | None:
+    point = query.as_of or today
+    selected = set(query.compare_dates or ((point,) if point else ()))
+    for key in ("excluded_time", "only_time"):
+        if not entities[key]:
+            continue
+        matched = set()
+        for phrase in entities[key]:
+            fields: _Entities = {}
+            dates, invalid = _dates(phrase, fields, today)
+            if invalid:
+                return "MISSING_TIME"
+            if dates:
+                periods = (*fields["year"], *fields["month"])
+                matched.update(d for d in selected if d in dates or d.isoformat().startswith(periods))
+            elif today is None:
+                if selected or (key == "excluded_time" and _CURRENT.search(phrase)):
+                    return "MISSING_TIME"
+            elif _CURRENT.search(phrase):
+                matched.update(selected & {today})
+            else:
+                matched.update(d for d in selected if d < today)
+        conflicts = matched if key == "excluded_time" else selected - matched
+        if conflicts:
+            return "AMBIGUOUS_SCOPE" if query.as_of or query.compare_dates else "MISSING_TIME"
+    return None
+
+
 def _time_and_location(
     query: Query, text: str, rest: str, entities: _Entities, source: Document | None,
     today: date | None, required: tuple[str, ...],
@@ -358,7 +396,7 @@ def _time_and_location(
     explicit = query.compare_dates or ((query.as_of,) if query.as_of else ())
     past = _PAST.search(rest)
     current = _CURRENT.search(rest)
-    compare_now = current and days and _COMPARE.search(rest)
+    compare_now = current and days and (_COMPARE.search(rest) or len(entities["only_time"]) > 1)
     if compare_now and today and not explicit and today not in days:
         days = (*days, today)
         entities["time"] = (*entities["time"], today.isoformat())
@@ -424,7 +462,8 @@ def _time_and_location(
                 changes[field] = int(number)
     if len(entities["page_number"]) + len(entities["slide_number"]) > 1:
         clarify = "AMBIGUOUS_SOURCE"
-    return query.model_copy(update=changes), clarify
+    effective = query.model_copy(update=changes)
+    return effective, clarify or _time_conflict(effective, entities, today)
 
 
 def _civic_scope(
@@ -495,7 +534,8 @@ def _intent(
         intents.append("source")
     if entities["ambiguous_source"]:
         missing = "AMBIGUOUS_SOURCE"
-    if query.as_of or query.compare_dates or _PAST.search(text) or _CURRENT.search(text) or "有效" in text:
+    if (query.as_of or query.compare_dates or entities.get("excluded_time")
+            or _PAST.search(text) or _CURRENT.search(text) or "有效" in text):
         intents.append("temporal")
     if (query.compare_dates or any(len(entities.get(k, ())) > 1 for k in (*_SCOPE, "model"))
             or _COMPARE.search(text)):
@@ -571,9 +611,9 @@ _PROTECTED_WORDS["civic"].update(_TOPICS)
 _PROTECTED = {
     domain: re.compile(
         rf"{_UNIT_SYMBOL}|[+\-]?\d+(?:\.\d+)?|[≥≤=<>%≠≈]|不?(?:[大小高低多少等]于|超过)|至少|至多|最多|最少|"
-        r"上限|下限|以上|以下|除外|不(?:得|必|能|可|应|许|用|需要|允许|要求)|无需|无须|"
+        r"上限|下限|以上|以下|[以之][内外]|除外|不(?:得|必|能|可|应|许|用|需要|允许|要求)|无需|无须|"
         rf"{_TIME_LABEL}|{_RELATIVE_YEAR}年|{_pattern(_DAY_OFFSETS)}|[之以][前后]|[早晚]于|"
-        r"[不没无否非未勿禁拒免]|(?:not|never|without)|"
+        r"[不没无否非未勿禁拒免别只仅]|排除|忽略|(?:not|never|without)|"
         + _pattern(words), re.IGNORECASE,
     )
     for domain, words in _PROTECTED_WORDS.items()
@@ -640,7 +680,10 @@ def understand(
     catalog, scopes = _catalog(documents)
     entities: _Entities = {}
     sources, rest = _sources(text, catalog, entities)
-    rest = _EXCLUDED_TIME.sub(" ", rest)
+    entities["excluded_time"] = _time_limits(rest, _EXCLUDED_TIME)
+    if entities["excluded_time"]:
+        rest = _EXCLUDED_TIME.sub(" ", rest)
+    entities["only_time"] = _time_limits(rest, _ONLY_TIME)
     fields, request = _extract(rest, query.domain, scopes)
     entities.update(fields)
     source_id = _single(query.document_ids or entities["document_id"] or sources)

@@ -86,8 +86,9 @@ def test_comparison_matches_both_requested_dates(bench, phrase, selected):
 
 def test_history_only_accepts_two_prior_dates(bench):
     dates = (date(2024, 7, 1), YESTERDAY)
-    plan = bench.ask(Query(question="只看历史政策，" + QUESTION, compare_dates=dates)).plan
-    assert not plan.clarify and plan.query.compare_dates == dates
+    result = bench.ask(Query(question="只看历史政策，" + QUESTION, compare_dates=dates))
+    assert result.answer.verified
+    assert {(c.document_id, c.effective_date) for c in result.answer.claims} == {("prior", day) for day in dates}
 
 
 @pytest.mark.parametrize("lead", ["麻烦查一下", "查询一下", "请查一下", "请查询一下清源区", "帮我查下清源区"])
@@ -105,15 +106,15 @@ def test_request_lead_cannot_hide_an_unknown_issuer_or_district(bench, lead):
     assert not result.answer.claims and not result.retrieval.context
 
 
-@pytest.mark.parametrize(("before", "after"), [
-    ("以内", "以外"), ("以外", "以内"), ("之内", "之外"), ("以外", ""),
-    ("别查昨天", "查昨天"), ("只看今天", "看今天"),
+@pytest.mark.parametrize(("question", "before", "after"), [
+    ("X63的额定电压是否在4 kV以内？", "以内", "以外"),
+    ("X63的额定电压是否在4 kV以外？", "以外", "以内"),
+    ("X63的额定电压是否在4 kV之内？", "之内", "之外"),
+    ("X63的额定电压是否在4 kV以外？", "以外", ""),
+    ("别查昨天，X63的额定电压是多少？", "别查昨天", "查昨天"),
+    ("只看今天，X63的额定电压是多少？", "只看今天", "看今天"),
 ])
-def test_rewrite_keeps_the_bound_and_time_restrictions(before, after):
-    if before in {"别查昨天", "只看今天"}:
-        question = f"{before}，X63的额定电压是多少？"
-    else:
-        question = f"X63的额定电压是否在4 kV{before}？"
+def test_rewrite_keeps_the_bound_and_time_restrictions(question, before, after):
     query = Query(question=question, domain="equipment")
     plan = understand(query, (), Options(), today=TODAY, rewriter=lambda q: q.replace(before, after))
     assert plan.variants == (question,) and plan.rewrite_reason == "protected_change"

@@ -188,6 +188,22 @@ def _approved(data: dict) -> dict:
     return summary.model_dump()
 
 
+def _matches_recall(metric: dict) -> bool:
+    value = metric["value"]
+    for key in ("numerator", "denominator"):
+        if key in metric and (type(metric[key]) is not int or metric[key] < 0):
+            return False
+    found = metric.get("numerator")
+    groups = metric.get("denominator")
+    if groups is not None and (groups == 0) != (value is None):
+        return False
+    if found is None:
+        return True
+    if not groups:
+        return (found == 0) == (value in (None, 0))
+    return found <= groups and value == found / groups
+
+
 def _matches_metrics(raw: dict, entries: tuple[_Row, ...]) -> bool:
     attempts = raw.get("attempts", len(entries))
     if not isinstance(attempts, int) or attempts != len(entries):
@@ -195,12 +211,26 @@ def _matches_metrics(raw: dict, entries: tuple[_Row, ...]) -> bool:
     latencies = sorted(row.metrics.latency_ms for row in entries)
     if raw["timing"]["p95_ms"] != latencies[math.ceil(attempts * 0.95) - 1]:
         return False
+    final = raw["retrieval"]["final"]
+    if not _matches_recall(final["recall@5"]):
+        return False
     scores = [row.metrics.mrr5 for row in entries if row.metrics.mrr5 is not None]
-    reported = raw["retrieval"]["final"]["mrr@5"]["value"]
+    total = sum(scores)
+    mrr = final["mrr@5"]
+    reported = mrr["value"]
+    count = mrr.get("denominator", len(scores))
+    numerator = mrr.get("numerator", total)
+    if (
+        type(count) is not int
+        or count != len(scores)
+        or type(numerator) not in (int, float)
+        or not math.isclose(numerator, total, rel_tol=1e-12)
+    ):
+        return False
     if not scores:
         return reported is None
     return reported is not None and math.isclose(
-        reported, sum(scores) / len(scores), rel_tol=1e-12
+        reported, total / len(scores), rel_tol=1e-12
     )
 
 
