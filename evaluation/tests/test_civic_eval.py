@@ -2,6 +2,7 @@ import gzip
 import json
 from datetime import date
 from hashlib import sha256
+from pathlib import Path
 
 import pytest
 from rag_app.core.models import Document, Query
@@ -59,6 +60,35 @@ def test_registered_controls():
     assert all(stages(t)[name] in set(arms.values()) for t in THRESHOLDS for name in stages(t))
     with pytest.raises(ValueError):
         stages(0.5)
+
+
+@pytest.fixture
+def provider_source(tmp_path, monkeypatch):
+    root = Path(civic_eval.__file__).resolve().parents[1]
+    for folder in ("evaluation", "backend/rag_app", "backend/rag_app/core"):
+        target = tmp_path / folder
+        target.mkdir(parents=True)
+        for module in (root / folder).glob("*.py"):
+            if module.name != "provider.py":
+                (target / module.name).touch()
+    monkeypatch.setattr(civic_eval, "__file__", str(tmp_path / "evaluation/civic_eval.py"))
+    return tmp_path / "backend/rag_app/core/provider.py"
+
+
+def test_protocol_requires_provider_source(provider_source):
+    with pytest.raises(FileNotFoundError) as exc:
+        civic_eval._protocol()
+    assert Path(exc.value.filename) == provider_source
+
+
+def test_provider_bytes_change_code_digest(provider_source):
+    source = b"version = 1\r\n"
+    provider_source.write_bytes(source)
+    before = civic_eval._protocol()
+    provider_source.write_bytes(b"version = 2\r\n")
+    after = civic_eval._protocol()
+    assert before["code_sha256"] != after["code_sha256"]
+    assert before["sources"]["backend/rag_app/core/provider.py"] == sha256(source).hexdigest()
 
 
 @pytest.mark.usefixtures("development_only")
