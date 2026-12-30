@@ -231,6 +231,10 @@ def _header_support(claim: Claim, header: Chunk, supported: list[tuple[Claim, Ch
     printed = [part.strip() for part in re.split(r"\||\t", header.original_text.strip("|"))]
     if len(printed) != len(header.headers):
         return False
+    unit = re.escape(_normalize(claim.unit))
+    column = re.compile(
+        rf"{re.escape(_normalize(claim.object))}(?:\({unit}\)|\[{unit}\]|【{unit}】|/?{unit})?"
+    )
     for term, row in supported:
         at = row.locator
         if (
@@ -254,7 +258,7 @@ def _header_support(claim: Claim, header: Chunk, supported: list[tuple[Claim, Ch
             if (
                 printed[i] == claim.value
                 and printed[i] in label.split(" / ")
-                and term.attribute in label
+                and column.fullmatch(_normalize(label.rsplit(" / ", 1)[-1]))
                 and cell == term.value
             ):
                 return True
