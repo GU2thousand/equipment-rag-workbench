@@ -59,7 +59,7 @@ _CLARIFICATIONS = {
 }
 _REFUSALS = {
     "UNCOVERED": "知识库缺少足以回答此问题的依据。",
-    "REPEALED": "该政策已废止，未找到适用的替代版本。",
+    "REPEALED": "该版本已失效，未找到适用的替代版本。",
     "CONFLICT": "适用依据存在冲突，暂时无法确定。",
     "CALENDAR_UNAVAILABLE": "缺少完整的工作日历，无法确定办结日期。",
     "UNSUPPORTED": "当前证据无法支持完整结论。",

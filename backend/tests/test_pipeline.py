@@ -329,6 +329,18 @@ def test_refresh_rebinds_visibility_review_and_status_without_mutating_old_index
     assert public.ask(CIVIC).answer.verified
 
 
+@pytest.mark.parametrize("status", ["EXPIRED", "DEPRECATED"])
+def test_a_lapsed_version_does_not_prove_formal_repeal(status):
+    cutoff = date(2025, 12, 31)
+    catalog = Workbench((parsed(status=status, effective_to=cutoff),), today=TODAY)
+    historical = catalog.ask(CIVIC.model_copy(update={"as_of": cutoff})).answer
+    assert historical.verified and historical.citations
+    refusal = catalog.ask(CIVIC).answer
+    assert (refusal.status, refusal.reason_code) == ("refused", "REPEALED")
+    assert "失效" in refusal.answer and "废止" not in refusal.answer
+    assert not refusal.claims and not refusal.citations
+
+
 def test_stale_and_rebound_refreshes_are_rejected_without_corrupting_the_index():
     bench = Workbench((parsed(),), today=TODAY)
     for snapshot in ((), (parsed(text="替换内容"),), (parsed(document_version="v2"),)):
