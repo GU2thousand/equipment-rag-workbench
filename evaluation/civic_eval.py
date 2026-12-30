@@ -63,7 +63,7 @@ def _protocol() -> dict:
         "backend/rag_app": "hybrid indexing ledger source_claims source_audit",
         "backend/rag_app/core": (
             "answer calculations chunking claims corpus corpus_formats corpus_programs dictionaries "
-            "eligibility models office parsing pipeline query retrieval selection tables vectors"
+            "eligibility models office parsing pipeline provider query retrieval selection tables vectors"
         ),
     }
     sources = {}
