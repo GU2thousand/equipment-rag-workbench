@@ -8,7 +8,7 @@ from decimal import ROUND_HALF_UP, Decimal
 
 from ..ledger import calculate
 from ..source_claims import normalized
-from .dictionaries import OBJECTS, aliases
+from .dictionaries import OBJECTS, aliases, payment_field
 from .models import Claim, Plan
 
 Calendar = Mapping[date, bool] | Callable[[date], bool]
@@ -140,6 +140,8 @@ def _check_conditions(plan: Plan, terms: list[tuple[Claim, str]], rule: re.Match
     for claim, text in terms:
         if claim.support == "extractive" and (_SUBSIDY.fullmatch(text) or _DEADLINE.fullmatch(text)):
             continue
+        if amount is not None and claim.support == "extractive" and claim.attribute == payment_field(text):
+            continue
         if claim.attribute == "表头单位" or (claim.support == "table" and claim.attribute == "办理时限"):
             continue
         note = _NOTE.fullmatch(text)
@@ -226,7 +228,10 @@ def compute(plan: Plan, claims: tuple[Claim, ...], calendar: Calendar | None) ->
     topic = question
     if "deadline" in plan.intents and plan.query.service_item:
         topic = question.replace(_compact(plan.query.service_item), "")
-    subsidy = "subsidy" in plan.intents or "补贴" in topic or "补助" in topic
+    subsidy = "subsidy" in plan.intents or (
+        ("deadline" not in plan.intents or "补贴" in plan.required or "元" in topic)
+        and ("补贴" in topic or "补助" in topic)
+    )
     deadline = "deadline" in plan.intents or ("受理" in question and not subsidy)
     if subsidy == deadline or plan.query.compare_dates:
         raise CalculationError("UNCOVERED")

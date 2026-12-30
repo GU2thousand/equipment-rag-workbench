@@ -22,7 +22,16 @@ from .claims import (
     supported,
     with_unit_headers,
 )
-from .dictionaries import ATTRIBUTES, BIGRAM, CIVIC_TOPICS, OBJECTS, ROWS, aliases
+from .dictionaries import (
+    ATTRIBUTES,
+    BIGRAM,
+    CIVIC_TOPICS,
+    OBJECTS,
+    PAYMENT_FIELDS,
+    ROWS,
+    aliases,
+    payment_field,
+)
 from .eligibility import valid_on
 from .equipment import filing_claims, topic_claims
 from .models import Answer, Chunk, Claim, Document, Evidence, Options, Plan
@@ -34,7 +43,7 @@ from .procedures import (
     prohibits_running_for_records,
 )
 from .provider import StreamAdapter
-from .query import equipment_request
+from .query import asks_subsidy_rule, equipment_request
 
 SemanticVerifier = Callable[[Claim, Chunk, Plan], bool]
 
@@ -161,6 +170,8 @@ def _priority(text: str) -> bool:
 
 
 def _fields(claim: Claim, plan: Plan) -> set[str]:
+    if plan.query.domain == "civic" and claim.attribute in PAYMENT_FIELDS:
+        return {claim.attribute}
     if claim.locator.table_id and claim.attribute == "例外":
         return {"例外"}
     if claim.support == "table" or (plan.query.domain == "equipment" and claim.attribute in EQUIPMENT_UNITS):
@@ -247,6 +258,7 @@ def _active_on(period: re.Match, day: date) -> bool:
 def _policy_terms(claims: list[Claim], required: set[str], plan: Plan) -> tuple[list[Claim], set[str]]:
     calculation = "calculation" in plan.intents
     applicant = plan.query.applicable_object
+    show_rule = calculation or asks_subsidy_rule(plan.query.question)
     active = []
     conditions = set()
     inactive = set()
@@ -255,6 +267,10 @@ def _policy_terms(claims: list[Claim], required: set[str], plan: Plan) -> tuple[
             active.append(claim)
             continue
         text = re.sub(r"\s+", "", normalized(claim.original_quote)).rstrip("。.")
+        if not show_rule and re.search(r"补[贴助](?:金额)?按核定.+%计算", text):
+            continue
+        if field := payment_field(text):
+            claim = claim.model_copy(update={"attribute": field})
         if calculation and _BACKGROUND.match(text):
             continue
         if applicant and applicant != "不限" and any(

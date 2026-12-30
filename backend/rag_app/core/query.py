@@ -16,6 +16,7 @@ from .dictionaries import (
     EQUIPMENT_ACTIONS,
     EQUIPMENT_WARNINGS,
     OBJECTS,
+    PAYMENT_FIELDS,
     ROWS,
     UNITS,
     aliases,
@@ -112,6 +113,17 @@ _PERSON_NAME = re.compile(
     r"(工作人员|经办人|承办人|负责人|审批人员?|联系人|申请人)的?(?:姓名|名字|叫什么|是谁|姓什么)"
 )
 _MATERIAL_DUE = re.compile(r"最[晚迟](?:何时|什么时候|哪天|几号)?(?:提交|交|递交)(?:申请)?材料")
+_PAYMENT_RULE = re.compile(r"(?:如何|怎么|怎样)(?:计|核)?算|计算(?:公式|规则|方式|方法)")
+_PAYOUT = re.compile(
+    r"(?:(?<!最高)(?<!最多)(?:能|可(?:以)?|会|应|实际|我)(?:申?领(?:取)?|拿|收|得|发(?:放)?|给|获(?:得)?|补[贴助]?|享受|到[手账])到?"
+    r"(?:补[贴助])?|(?:我|本人)的补[贴助])(?:金额)?(?:是|为)?多少(?!个|次|人|月|天|比例)|"
+    r"(?:具体|实发|实际|到手|到账)(?:金额|补[贴助])|(?:算一?下|算一份|测算|核算)(?:我的|个人)?(?:补[贴助]|金额)"
+)
+_DEADLINE = re.compile(
+    r"办理截止日|办结日(?:期)?|办结截止日|(?<!提交)截止日期|到期日|"
+    r"(?:哪一?[天日]|几号|何时|什么时候|最晚|最迟)(?:能|可以)?(?:办结|办完|办好|到期)|"
+    r"(?:办理|办结)(?:时限|期限).{0,10}(?:截止日|最后一天|具体日期|对应的?日期|(?:截止|算)到哪一?[天日])"
+)
 _COMPARE = re.compile(r"对比|比较|区别|差异|不同|对照|相比|新旧|compare|\bvs\b")
 _PAST = re.compile(
     r"新旧|当时|(?:历史|原来?|旧|以前|之前|过去|以往|往年)的?"
@@ -347,6 +359,7 @@ def _extract(text: str, domain: Domain, scopes: _Scopes) -> tuple[_Entities, str
 
 
 def _required(text: str, domain: Domain, services: tuple[str, ...] = ()) -> tuple[str, ...]:
+    payment = ()
     if domain == "civic":
         text = _PERSON_NAME.sub(r"\1姓名", text)
         text = _MATERIAL_DUE.sub("提交期限", text)
@@ -359,11 +372,21 @@ def _required(text: str, domain: Domain, services: tuple[str, ...] = ()) -> tupl
             r"|(?:通知|送达)后(?:几|多少)[日天]内|多久才(?:行|够|能申请)",
             "受理条件", text,
         )
-        if any(item.endswith(("补贴", "补助")) for item in services):
-            text = re.sub(r"比例|上限|封顶|实际金额|补贴金额|补助金额|多少钱|多少元", "补贴", text)
+        if re.search(r"补[贴助]", text) or any(item.endswith(("补贴", "补助")) for item in services):
+            payment = tuple(field for field, (ask, _) in PAYMENT_FIELDS.items() if ask.search(text))
+            amount = (_PAYOUT.search(text) or _PAYMENT_RULE.search(text)
+                      or re.search(r"比例|上限|封顶|(?<!核定)金额|多少钱|多少元", text))
+            if payment or (_DEADLINE.search(text) and not amount):
+                text = re.sub(r"补[贴助]", " ", text)
+                for field in payment:
+                    text = PAYMENT_FIELDS[field][0].sub(" ", text)
+            if amount:
+                text += "补贴"
+        if _DEADLINE.search(text):
+            text += "办理时限"
     else:
         text = re.sub(r"(材料|资料|凭证|发票|订单|单据)(?:的|状态|显示|有)?异常", r"\1", text)
-    required = _terms(text, aliases(ATTRIBUTES[domain]))
+    required = _terms(text, aliases(ATTRIBUTES[domain])) + payment
     if "故障" in required and "安全" not in required and re.search(r"先|顺序|应急|紧急|处置|如何处理|怎么处理", text):
         return (*required, "安全")
     return required
@@ -539,6 +562,12 @@ def _civic_scope(
     return query, None
 
 
+def asks_subsidy_rule(text: str) -> bool:
+    return bool(_PAYMENT_RULE.search(text) or re.search(
+        r"补[贴助](?:的)?(?:标准|规则|金额|基数)|比例|上限|封顶|最高|最多|舍入|小数", text,
+    ))
+
+
 def _intent(
     text: str, query: Query, entities: _Entities, required: tuple[str, ...], sources: tuple[str, ...],
 ) -> tuple[list[str], str | None]:
@@ -567,12 +596,11 @@ def _intent(
         intents.append("process")
 
     calculate = re.search(r"帮.*算|请计算|算算|算出|计算一下|换算|求出|合计", text)
-    deadline = query.domain == "civic" and re.search(
-        r"办理截止日|办结日期|办结截止日|(?<!提交)截止日期|到期日|(?:哪天|几号|何时|什么时候|最晚|最迟)(?:能|可以)?办结",
-        text,
-    )
+    if "补贴" in required and _PAYMENT_RULE.search(text):
+        calculate = None
+    deadline = query.domain == "civic" and _DEADLINE.search(text)
     subsidy = "补贴" in required and (
-        calculate or entities["amount"] or re.search(r"能补多少|能领多少|具体金额|实际补贴|能拿多少", text)
+        calculate or entities["amount"] or _PAYOUT.search(text)
     )
     if calculate or deadline or subsidy:
         intents.append("calculation")
