@@ -52,7 +52,7 @@ _ERRORS = {
     "GENERATION_TIMEOUT": "生成超时，请稍后重试。",
     "VERIFICATION_FAILED": "核验服务异常，请稍后重试。",
 }
-_HAZARD = re.compile(r"异常|危险|故障|事故|安全|应急|冒烟|起火|漏电|焦味|烧焦|异味|过热|风险")
+_HAZARD = re.compile(r"异常|危险|故障|事故|安全|应急|冒烟|起火|漏电|焦味|烧焦|异味|过热|风险|(?:报警|警报|告警|预警)(?!器)")
 _PRIORITY = re.compile(r"优先|首先|立即|第一时间|先(?!生)|首要|立刻")
 _ACTION = re.compile(r"安全|停止|停机|停用|断电|切断|关闭|隔离|撤离|疏散|远离|保护|关停|断开|报警")
 _FOLLOW = re.compile(
@@ -65,6 +65,17 @@ _NEGATED_STOP = re.compile(r"(?:不得|不要|不可|禁止|无需|不应|不能
 _CONTACT = re.compile(r"联系|联络|通知|报修|上报|拨打|转交|转接|转至|交由")
 _NEXT = re.compile(r"随后|再|然后|同时|接着|并|之后")
 _RUN_OBJECT = re.compile(rf"{OPERATING.pattern}\s*([\w.-]+)")
+_CONDITION_START = r"一旦|当|若|如果|如有|如|在"
+_CONDITION = re.compile(rf"^(?:{_CONDITION_START})|(?:时|前|后|下|期间|过程中)$")
+_STATE = re.compile(
+    rf"{_HAZARD.pattern}|{OPERATING.pattern}|{_ACTION.pattern}|使用|处于|进入|发出|触发|温度|压力|电压|电流"
+)
+_EVENT_MODIFIERS = re.compile(
+    rf"^(?:请问|遇到|{_CONDITION_START})|"
+    r"(?:发生|出现|发现|运行|发出|确认|恢复|听到|收到|解除|重新|现场|突然|正常|已经|持续|连续|"
+    r"[首再多数]次|[长短]时间|[尚还正仍]?[未在]|的)+$"
+)
+_DEVICE = re.compile(r"^([\w.-]+?(?:机组|机器|设备|装置|系统|[机泵器阀炉柜扇车舱塔罐箱仪线带]))")
 _ROW_FIELDS = {"受理条件", "办理时限", "申请材料"}
 _TERMS = {domain: aliases(terms) for domain, terms in ATTRIBUTES.items()}
 _CIVIC_REQUEST = re.compile(
@@ -352,12 +363,18 @@ def _select(plan: Plan, sources: tuple[Origin, ...]) -> tuple[Claim, ...]:
     return with_unit_headers(claims, sources)
 
 
-def _hazard_subject(text: str) -> str:
-    hazard = _HAZARD.search(text)
-    if not hazard:
+def _hazard_subject(text: str, *, condition: bool = False) -> str:
+    event = (_STATE if condition else _HAZARD).search(text)
+    if event:
+        prefix = re.split(r"[，,。！？；;：:]", text[:event.start()])[-1].strip()
+        actor = _EVENT_MODIFIERS.sub("", prefix).strip()
+        if actor or not condition:
+            return actor
+        text = text[event.end():]
+    if not condition:
         return ""
-    prefix = re.split(r"[，,。！？；;：:]", text[:hazard.start()])[-1].strip()
-    return re.sub(r"^(?:请问|遇到|当|若|如果)|(?:发生|出现|发现|运行)$", "", prefix)
+    device = _DEVICE.match(_CONDITION.sub("", text).strip())
+    return device[1] if device else ""
 
 
 def _procedure_complete(plan: Plan, claims: tuple[Claim, ...]) -> bool:
@@ -368,6 +385,7 @@ def _procedure_complete(plan: Plan, claims: tuple[Claim, ...]) -> bool:
     first = PROHIBITION.split(claims[0].original_quote, 1)[0]
     requested = _hazard_subject(plan.query.question)
     actual = _hazard_subject(first)
+    subject = actual or first
     if not plan.models and requested not in actual and actual not in requested:
         return False
     for claim in claims:
@@ -375,13 +393,12 @@ def _procedure_complete(plan: Plan, claims: tuple[Claim, ...]) -> bool:
         if not same_device(first, quote):
             return False
         for warning in PROHIBITION.finditer(quote):
-            clauses = re.split(r"[，,。！？；;：:]", quote[:warning.start()])
-            subjects = [_hazard_subject(clause) for clause in clauses]
-            actor = clauses[-1].strip()
-            if not actor.endswith(("时", "前", "后", "下")):
-                subjects.append(actor)
+            clauses = [part.strip() for part in re.split(r"[，,。！？；;：:]", quote[:warning.start()])]
+            subjects = [_hazard_subject(part, condition=bool(_CONDITION.search(part))) for part in clauses]
+            if not _CONDITION.search(clauses[-1]):
+                subjects.append(clauses[-1])
             subjects.extend(target[1] for target in _RUN_OBJECT.finditer(quote, warning.end()))
-            if any(name not in first and not re.fullmatch(r"[该本]?(?:设备|机器|装置)", name) for name in subjects):
+            if any(name not in subject and not re.fullmatch(r"[该本]?(?:设备|机器|装置)", name) for name in subjects):
                 return False
     text = "\n".join(c.text for c in claims)
     if _NEGATED_STOP.search(text):
