@@ -8,9 +8,10 @@ from decimal import Decimal
 from itertools import pairwise
 
 from ..source_claims import figure_ids, normalized, numbers
-from .dictionaries import ATTRIBUTES, ROWS, UNITS, aliases
-from .eligibility import valid_on
+from .dictionaries import ATTRIBUTES, CIVIC_COMPLETION, ROWS, UNITS, aliases
+from .eligibility import eligible_on, valid_on
 from .models import Chunk, Claim, Document, Evidence, Plan
+from .selection import compact_table
 from .tables import FOOTNOTE
 
 _INSTRUCTION = re.compile(
@@ -108,33 +109,46 @@ def _in_scope(plan: Plan, doc: Document, chunk: Chunk) -> bool:
     return figure_ids(q.question).issubset(figure_ids(chunk.text))
 
 
+def _members(item: Evidence, plan: Plan) -> tuple[Chunk, ...]:
+    members = item.members or (item.chunk,)
+    if item.chunk not in members or len({c.chunk_id for c in members}) != len(members):
+        return ()
+    expanded = item.text == "\n".join(c.text for c in members)
+    if not expanded and (len({c.block_id for c in members}) != len(members) or item.text != compact_table(members)):
+        return ()
+    allowed = tuple(
+        c for c in members
+        if c.document == item.chunk.document and c.parent_id == item.chunk.parent_id
+        and (c == item.chunk or c.parent_id) and c.text.strip()
+        and _in_scope(plan, c.document, c) and not _INSTRUCTION.search(normalized(c.text))
+    )
+    return allowed if expanded or len(allowed) == len(members) else ()
+
+
 def origins(plan: Plan, context: tuple[Evidence, ...], allowed: tuple[Document, ...],
             today: date, *, check_dates: bool = True) -> tuple[Origin, ...]:
     """The caller supplies ACL-filtered versions. Parent membership grants no additional access."""
-    catalog = {doc.document_id: doc for doc in allowed}
-    if len(catalog) != len(allowed) or len({e.citation_id for e in context}) != len(context):
+    if len({d.document_id for d in allowed}) != len(allowed) or len({e.citation_id for e in context}) != len(context):
         return ()
     result = []
     seen = set()
     for day in plan.query.compare_dates or (plan.query.as_of or today,):
-        replaced = {
-            d.supersedes for d in allowed
-            if d.status != "PENDING_REVIEW" and d.effective_from and d.effective_from <= day
-        }
+        daily = allowed
+        if check_dates and plan.query.domain == "civic":
+            daily = eligible_on(allowed, plan, day)
+        elif check_dates:
+            replaced = {
+                d.supersedes for d in allowed
+                if d.status != "PENDING_REVIEW" and d.effective_from and d.effective_from <= day
+            }
+            daily = tuple(d for d in allowed if valid_on(d, day) and d.document_id not in replaced)
+        catalog = {d.document_id: d for d in daily}
         for item in context:
             doc = item.chunk.document
             if catalog.get(doc.document_id) != doc:
                 continue
-            if check_dates and (not valid_on(doc, day) or doc.document_id in replaced):
-                continue
-            for chunk in item.members or (item.chunk,):
-                if chunk.document != doc or chunk.parent_id != item.chunk.parent_id:
-                    continue
-                if chunk != item.chunk and not chunk.parent_id:
-                    continue
-                if not chunk.text.strip() or chunk.text not in item.text or not _in_scope(plan, doc, chunk):
-                    continue
-                if _INSTRUCTION.search(normalized(chunk.text)) or (day, chunk.chunk_id) in seen:
+            for chunk in _members(item, plan):
+                if (day, chunk.chunk_id) in seen:
                     continue
                 seen.add((day, chunk.chunk_id))
                 labels = [day.isoformat()] if plan.query.compare_dates else []
@@ -271,12 +285,17 @@ def _table(origin: Origin, plan: Plan) -> Iterator[Claim]:
         subject = _ROW_NAMES.get(subject, subject)
     if (rows := plan.entities.get("row")) and subject not in rows:
         return
+    pinned = plan.query.page_number if chunk.char_range is not None else None
+    span = chunk.locator.page_range
     for i, (header, cell) in enumerate(zip(chunk.headers, chunk.cells, strict=True)):
         if i == subject_index:
             continue
         column = _column(header, chunk.units[i] if chunk.units else "", cell)
         if column:
             attribute, value, unit = column
+            if (pinned and span and pinned > span[0] and unit and not _quantity(cell)
+                    and (i >= len(chunk.repeated_units) or chunk.repeated_units[i] != unit)):
+                continue
             field = _TERMS[plan.query.domain].get(attribute, attribute)
             if (field in _DIMENSIONS and (plan.query.domain == "equipment" or numbers(value))
                     and _UNITS.get(unit, unit) not in _DIMENSIONS[field]):
@@ -284,6 +303,8 @@ def _table(origin: Origin, plan: Plan) -> Iterator[Claim]:
             yield origin.claim(f"col{i}", quote, subject, attribute,
                                text=f"{chunk.cells[subject_index]}的{attribute}为{value}{unit}。",
                                value=value, unit=unit, support="table")
+    if pinned:
+        return
     for i, note in enumerate(chunk.footnotes):
         if note and note in chunk.text:
             yield origin.claim(f"note{i}", note, subject, "例外", value=note)
@@ -302,7 +323,7 @@ def attributes(text: str, plan: Plan) -> set[str]:
     if domain == "civic":
         if re.search(r"(?:须|应|需)提交", text):
             terms.add("申请材料")
-        if re.search(r"\d+个?工作日(?:内)?办结", text):
+        if CIVIC_COMPLETION.search(text):
             terms.add("办理时限")
         if "核定费用" in text:
             terms.discard("费用")

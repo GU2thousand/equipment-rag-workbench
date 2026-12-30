@@ -139,6 +139,7 @@ class Chunk(_Model):
     headers: tuple[str, ...] = ()
     cells: tuple[str, ...] = ()
     units: tuple[str, ...] = ()
+    repeated_units: tuple[str, ...] = ()
     original_text: str = ""
     normalized_text: str = ""
     char_range: Annotated[tuple[_Index, _Index], AfterValidator(_ordered)] | None = None

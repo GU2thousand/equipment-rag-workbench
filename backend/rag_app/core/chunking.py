@@ -7,7 +7,7 @@ from hashlib import sha256
 
 from ..indexing import chunk_blocks
 from .models import Block, Chunk, Document, Parsed
-from .tables import normalize
+from .tables import normalize, unit
 
 _BOUNDARY = re.compile(r"[。！？；\n]|[.!?;](?=\s|$)")
 _TOPICS = re.compile(r"适用[对象范围]+|受理条件|办理时限|申请材料|办理流程|申请条件|有效期|"
@@ -156,6 +156,11 @@ def chunks(parsed: Parsed, strategy: str = "title", *, parent_limit: int = 1800)
     if strategy == "window":
         return tuple(_windows(parsed, namespace))
 
+    repeated_units = {
+        (b.locator.table_id, b.locator.page_number): tuple(map(unit, b.cells))
+        for b in parsed.blocks if b.kind == "table_header" and b.locator.page_range
+        and b.locator.page_number and b.locator.page_number > b.locator.page_range[0]
+    }
     results = []
     for group in _sections(parsed.blocks):
         for members, body in _families(group, None if strategy == "row" else parent_limit):
@@ -164,14 +169,17 @@ def chunks(parsed: Parsed, strategy: str = "title", *, parent_limit: int = 1800)
             for block, start, stop in members:
                 original = block.original_text[start:stop]
                 text = original
+                printed = ()
                 if block.cells:
                     text = "\n".join((" | ".join(block.headers), original, *block.footnotes))
+                    printed = repeated_units.get((block.locator.table_id, block.locator.page_number), ())
                 results.append(Chunk(
                     document=doc, chunk_id=_id(namespace, parent, block.block_id, start, stop),
                     block_id=block.block_id, locator=block.locator, parent_id=parent,
                     parent_text=body if parent else "", char_range=(start, stop), text=text,
                     search_text=_search(doc, block, text, strategy), heading_path=block.heading_path,
                     section_path=block.section_path, footnotes=block.footnotes, headers=block.headers,
-                    cells=block.cells, units=block.units, original_text=original, normalized_text=normalize(original),
+                    cells=block.cells, units=block.units, repeated_units=printed,
+                    original_text=original, normalized_text=normalize(original),
                 ))
     return tuple(results)

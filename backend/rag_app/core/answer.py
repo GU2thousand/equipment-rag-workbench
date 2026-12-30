@@ -2,7 +2,7 @@
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import date
 from itertools import product
 from time import monotonic
@@ -22,7 +22,7 @@ from .claims import (
     supported,
     with_unit_headers,
 )
-from .dictionaries import ATTRIBUTES, ROWS, aliases
+from .dictionaries import ATTRIBUTES, OBJECTS, ROWS, aliases
 from .eligibility import valid_on
 from .models import Answer, Chunk, Claim, Document, Evidence, Options, Plan
 from .provider import StreamAdapter
@@ -79,6 +79,39 @@ _ILLUSTRATION = re.compile(
     r"例如|举例|案例|示例|工单(?:号|编号)?\s*[:：]?\s*[A-Za-z0-9]"
     r"|(?:19|20)\d{2}[-./年]\d{1,2}[-./月]\d{1,2}(?!\d|日?(?:前|后|至|起|施行|生效))"
 )
+_DAY = r"\d{4}[-年/.]\d{1,2}[-月/.]\d{1,2}日?"
+_PERIOD = re.compile(
+    rf"(?:自|从)?(?P<start>{_DAY})(?:起?,?[至到~—-](?P<end>{_DAY}|\d{{1,2}}月\d{{1,2}}日)(?:止|期间)?"
+    r"|起?(?:执行|施行|实施|生效)|起)"
+    rf"|(?:有效期?至|截至|截止至?)(?P<until>{_DAY})"
+)
+_PERIOD_SUBJECT = re.compile(
+    r"(?:(?:本|该|以下)?(?:办法|细则|规定|通知|政策|补贴|补助|标准))?(?:仅?适用于|有效期[:为]?)?"
+)
+_ADJUSTMENT = re.compile(
+    r"(?:暂停|中止|停止)(?:办理|计时|计入|计算|计数)|顺延|重新计时|"
+    r"(?:计时|办理|受理|期限|日期)(?:暂停|中止|延期|延长)|"
+    r"(?:期间|时间|补正|审核|复核|公示).{0,12}不予?计(?:入|算在内)"
+)
+_PAYMENT_TERM = re.compile(
+    r"(?:核定(?:金额|费用|支出|成本)|最低|最高|起付|上限|下限|封顶).{0,14}\d(?:万)?元|"
+    r"(?:核定|比例|按|费率).{0,12}\d%|四舍五入|取整|进一法|去尾法|保留.{0,6}(?:小数|位)|"
+    r"小数点后|舍去|截尾"
+)
+_BACKGROUND = re.compile(
+    r"^(?:例如|举例|示例|案例|旧版规则|原收费标准|旧标准|历史记录|"
+    r"(?:上年度?|去年|往年|历年|历史).{0,12}(?:统计|累计|合计|共计))"
+)
+_APPLICANTS = aliases(OBJECTS)
+_APPLICANT = "|".join(sorted(_APPLICANTS, key=len, reverse=True))
+_APPLICANT_TERM = re.compile(
+    rf"仅适用于|申请人(?:(?:须|应|必须|需)为|限)|适用对象[:为](?!不限)|^限(?:为|于)?(?:{_APPLICANT})"
+)
+_FEE = re.compile(
+    rf"({_APPLICANT})?(?:申请|办理)?(?<!核定)(?:费用|手续费|收费标准)(?:统一)?[:为是]?(?:人民币)?"
+    r"(\d+(?:\.\d+)?)(万元|元|块钱)"
+)
+_DURATION = re.compile(r"(?:时限|办理期限|受理后)[:为是]?(\d+)(个工作日|工作日|自然日|天|小时|分钟)")
 
 
 def _stop(reason: str) -> Answer:
@@ -188,6 +221,60 @@ def _prefer_rules(claims: list[Claim], plan: Plan) -> list[Claim]:
     ]
 
 
+def _active_on(period: re.Match, day: date) -> bool:
+    def parse(text: str, year: int = 0) -> date:
+        parts = [int(n) for n in re.findall(r"\d+", text)]
+        if len(parts) == 2:
+            parts.insert(0, year)
+        return date(*parts)
+
+    try:
+        start = parse(period["start"]) if period["start"] else date.min
+        end = period["end"] or period["until"]
+        return start <= day <= (parse(end, start.year) if end else date.max)
+    except ValueError:
+        return False
+
+
+def _policy_terms(claims: list[Claim], required: set[str], plan: Plan) -> tuple[list[Claim], set[str]]:
+    """Separate dated rules from conditions that qualify other claims in the same notice."""
+    calculation = "calculation" in plan.intents
+    applicant = plan.query.applicable_object
+    active = []
+    conditions = set()
+    inactive = set()
+    for claim in claims:
+        if claim.support != "extractive":
+            active.append(claim)
+            continue
+        text = re.sub(r"\s+", "", normalized(claim.original_quote)).rstrip("。.")
+        if calculation and _BACKGROUND.match(text):
+            continue
+        if applicant and applicant != "不限" and any(
+            name and _APPLICANTS[name] != applicant for name, _, _ in _FEE.findall(text)
+        ):
+            continue
+        if calculation and "办理时限" in required and _ADJUSTMENT.search(text):
+            conditions.add(claim.claim_id)
+        elif periods := list(_PERIOD.finditer(text)):
+            standalone = len(periods) == 1 and _PERIOD_SUBJECT.fullmatch(_PERIOD.sub("", text))
+            if standalone and re.search("补贴|补助", text) and "补贴" not in required:
+                continue
+            if not all(_active_on(period, claim.effective_date) for period in periods):
+                if standalone:
+                    inactive.add((claim.document_id, claim.effective_date))
+                continue
+            if standalone:
+                conditions.add(claim.claim_id)
+        if calculation:
+            if applicant and text.count(":") > 1:
+                text = re.sub(rf"适用对象:{re.escape(applicant)}(?=[,;|]|$)", "", text)
+            if _APPLICANT_TERM.search(text) or ("补贴" in required and _PAYMENT_TERM.search(text)):
+                conditions.add(claim.claim_id)
+        active.append(claim)
+    return [c for c in active if (c.document_id, c.effective_date) not in inactive], conditions
+
+
 def _select(plan: Plan, sources: tuple[Origin, ...]) -> tuple[Claim, ...]:
     def continues(first: str, step: str) -> bool:
         return _priority(first) and bool(_FOLLOW.match(step))
@@ -201,6 +288,9 @@ def _select(plan: Plan, sources: tuple[Origin, ...]) -> tuple[Claim, ...]:
     candidates = [
         claim for source in sources for claim in facts(source, plan, continues=continues if safety else None)
     ]
+    conditions = set()
+    if plan.query.domain == "civic":
+        candidates, conditions = _policy_terms(candidates, required, plan)
     specific_exception = (
         plan.query.domain == "civic" and required == {"例外"}
         and re.search(r"能否|可否|是否|能不能|可以吗|受理吗|申请吗", plan.query.question)
@@ -232,7 +322,7 @@ def _select(plan: Plan, sources: tuple[Origin, ...]) -> tuple[Claim, ...]:
             continue
         if "例外" in fields and any(str(getattr(claim.locator, k)) not in v for k, v in locations.items()):
             continue
-        if note or ("例外" in fields and plan.query.domain == "civic"):
+        if note or claim.claim_id in conditions or ("例外" in fields and plan.query.domain == "civic"):
             exceptions[key] = claim
         relevant = bool(fields & required)
         if not required:
@@ -322,6 +412,31 @@ def _procedure_complete(plan: Plan, claims: tuple[Claim, ...]) -> bool:
     return True
 
 
+def _readings(claim: Claim, plan: Plan) -> Iterator[tuple[str, str, tuple]]:
+    field = _TERMS[plan.query.domain].get(claim.attribute, claim.attribute)
+    if plan.query.domain == "civic" and (claim.support == "extractive" or (field == "费用" and claim.unit)):
+        text = re.sub(r"\s+", "", normalized(claim.original_quote))
+        fees = _FEE.findall(text) if claim.support == "extractive" else []
+        if not fees and field == "费用" and claim.unit in {"元", "万元", "块钱", "人民币元"}:
+            fees.append(("", claim.value, claim.unit))
+        for subject, value, unit in fees:
+            amounts, _ = measurement_key(value, unit)
+            scale = 10000 if unit == "万元" else 1
+            yield "费用", _APPLICANTS.get(subject, ""), (tuple(v * scale for v in amounts), "元")
+        if field == "办理时限" and not _ADJUSTMENT.search(text):
+            durations = [(claim.value, claim.unit)] if claim.unit else _DURATION.findall(text)
+            for value, unit in durations:
+                yield field, "", measurement_key(value, unit)
+    elif (plan.query.domain == "equipment" and field in EQUIPMENT_UNITS) or (
+        claim.support == "table" and field == "办理时限" and claim.unit
+    ):
+        yield field, "", measurement_key(claim.value, claim.unit)
+    elif claim.support == "table" or (
+        claim.support == "extractive" and claim.unit and field in {"标准期限", "保修"}
+    ):
+        yield field, "", (claim.value, claim.unit)
+
+
 def _coverage(plan: Plan, claims: tuple[Claim, ...], sources: tuple[Origin, ...], today: date) -> str | None:
     """Check requested dimensions independently. A hit for one version cannot cover another."""
     if not claims or (_safety(plan) and not _procedure_complete(plan, claims)):
@@ -369,15 +484,10 @@ def _coverage(plan: Plan, claims: tuple[Claim, ...], sources: tuple[Origin, ...]
             scope = claim.effective_date, claim.object
             if eligibility.setdefault(scope, admitted) != admitted:
                 return "CONFLICT"
-        field = _TERMS[plan.query.domain].get(claim.attribute, claim.attribute)
-        measured = equipment and field in EQUIPMENT_UNITS
-        if measured or claim.support == "table" or (
-            claim.support == "extractive" and claim.unit and claim.attribute in {"办理时限", "标准期限", "保修"}
-        ):
+        for field, applicant, value in _readings(claim, plan):
             doc = docs[claim.document_id]
-            key = (doc.region, doc.service_item, doc.applicable_object, claim.effective_date,
+            key = (doc.region, doc.service_item, applicant or doc.applicable_object, claim.effective_date,
                    normalized(claim.object).upper(), field)
-            value = measurement_key(claim.value, claim.unit) if measured else (claim.value, claim.unit)
             if values.setdefault(key, value) != value:
                 return "CONFLICT"
     return None
