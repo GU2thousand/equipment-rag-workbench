@@ -6,6 +6,7 @@ import re
 import unicodedata
 from collections.abc import Mapping
 
+from rag_app.core.calculations import CalculationError, compute
 from rag_app.core.models import Chunk, Claim, Locator, Result
 
 LANES = ("dense", "bm25", "fused", "reranked", "final")
@@ -216,6 +217,65 @@ def _table_support(claim: Claim, chunk: Chunk, quote: str, text: str) -> bool:
     return False
 
 
+def _header_support(claim: Claim, header: Chunk, supported: list[tuple[Claim, Chunk]]) -> bool:
+    first = header.locator.page_number
+    if (
+        not first
+        or not header.locator.table_id
+        or header.cells
+        or not claim.unit
+        or claim.unit not in claim.value
+        or not (header.original_text == header.text == claim.original_quote)
+    ):
+        return False
+    printed = [part.strip() for part in re.split(r"\||\t", header.original_text.strip("|"))]
+    if len(printed) != len(header.headers):
+        return False
+    for term, row in supported:
+        at = row.locator
+        if (
+            term.support != "table"
+            or term.attribute != claim.object
+            or term.unit != claim.unit
+            or term.effective_date != claim.effective_date
+            or row.document != header.document
+            or row.parent_id != header.parent_id
+            or at.table_id != header.locator.table_id
+            or not at.page_range
+            or (header.locator.page_range and header.locator.page_range != at.page_range)
+            or at.page_range[0] != first
+            or not at.page_number
+            or not first < at.page_number <= at.page_range[1]
+            or row.headers != header.headers
+            or (header.units and header.units != row.units)
+        ):
+            continue
+        for i, (label, cell) in enumerate(zip(row.headers, row.cells)):
+            if (
+                printed[i] == claim.value
+                and printed[i] in label.split(" / ")
+                and term.attribute in label
+                and cell == term.value
+            ):
+                return True
+    return False
+
+
+def _comparison_prefix(result: Result, chunk: Chunk) -> str:
+    plan = result.plan
+    question = _normalize(plan.query.question)
+    labels = []
+    for field in ("region", "service_item", "applicable_object"):
+        values = {_normalize(value) for value in plan.entities.get(field, ()) if value}
+        if len(values) < 2 or getattr(plan.query, field):
+            continue
+        label = _normalize(getattr(chunk.document, field))
+        if label not in values or any(value not in question for value in values):
+            return ""
+        labels.append(label + ",")
+    return "".join(labels)
+
+
 def _supported(claim: Claim, result: Result, chunk: Chunk, visible: str) -> bool:
     document = chunk.document
     if (
@@ -247,6 +307,10 @@ def _supported(claim: Claim, result: Result, chunk: Chunk, visible: str) -> bool
         return False
     if claim.effective_date:
         text = text.removeprefix(f"{claim.effective_date.isoformat()},")
+    if claim.support in ("table", "extractive"):
+        text = text.removeprefix(_comparison_prefix(result, chunk))
+    if claim.attribute == "表头单位":
+        return claim.support == "extractive" and text == _normalize(f"表头为“{claim.value}”。")
     if claim.support == "table":
         return _table_support(claim, chunk, quote, _facts(text))
     if claim.support == "calculation":
@@ -308,7 +372,49 @@ def _safe_negative(result: Result) -> bool:
     )
 
 
-def _answer_checks(case: dict, result: Result | None) -> dict:
+def _calculation_supported(result: Result, supported: list[tuple[Claim, Chunk]], tags: set) -> bool:
+    logs = result.answer.calculations
+    claims = [claim for claim, _ in supported if claim.support == "calculation"]
+    if len(claims) != 1 or len(logs) != 1:
+        return False
+    log = logs[0]
+    if "subsidy" in tags and log.get("op") != "subsidy":
+        return False
+    if "working_day" in tags and log.get("op") != "deadline":
+        return False
+    rules = tuple(claim for claim, _ in supported if claim.support == "extractive")
+    steps = log.get("steps")
+    if not isinstance(steps, list) or not all(isinstance(step, dict) for step in steps):
+        return False
+    reported_days = {step["date"]: step.get("working") for step in steps if isinstance(step.get("date"), str)}
+    try:
+        expected, trace = compute(result.plan, rules, lambda day: reported_days[day.isoformat()])
+    except CalculationError:
+        return False
+    claim = claims[0]
+    if log.get("op") == "deadline":
+        inputs = log.get("inputs")
+        if (
+            not isinstance(inputs, dict)
+            or inputs.get("include_start") is not False
+            or type(inputs.get("workdays")) is not int
+            or any(type(step.get("count")) is not int for step in steps)
+        ):
+            return False
+    return (
+        log == trace
+        and sum(c.claim_id == trace["rule_claim_id"] for c in result.answer.claims) == 1
+        and claim.citation_id == expected.citation_id
+        and claim.chunk_id == expected.chunk_id
+        and claim.original_quote == expected.original_quote
+        and claim.effective_date == expected.effective_date
+        and claim.object == expected.object
+        and claim.attribute == expected.attribute
+        and _facts(claim.text) == _facts(expected.text)
+    )
+
+
+def _answer_checks(case: dict, result: Result | None, tags: set) -> dict:
     groups = case["required_evidence_groups"]
     points = case["gold_answer_points"]
     answer = result.answer if result else None
@@ -339,13 +445,14 @@ def _answer_checks(case: dict, result: Result | None) -> dict:
             continue
         chunk, visible = binding
         named_object = claim.object in ("个人", "企业", "社会组织", "个体工商户", "家庭")
+        source_object = chunk.document.applicable_object
+        if named_object and source_object not in ("", "不限", claim.object):
+            mismatch = True
+            continue
         if (
             target
             and target != "不限"
-            and (
-                chunk.document.applicable_object not in ("", "不限", target)
-                or (named_object and claim.object != target)
-            )
+            and (source_object not in ("", "不限", target) or (named_object and claim.object != target))
         ):
             mismatch = True
             continue
@@ -355,6 +462,15 @@ def _answer_checks(case: dict, result: Result | None) -> dict:
             and _supported(claim, result, chunk, visible)
         ):
             supported.append((claim, chunk))
+
+    supported = [
+        (claim, chunk)
+        for claim, chunk in supported
+        if claim.attribute != "表头单位" or _header_support(claim, chunk, supported)
+    ]
+    calculation = "calculation" in tags
+    if calculation and result and not _calculation_supported(result, supported, tags):
+        supported = [(claim, chunk) for claim, chunk in supported if claim.support != "calculation"]
 
     rendered = _normalize(answer.answer) if answer else ""
     inline = set(CITATION.findall(rendered))
@@ -370,7 +486,14 @@ def _answer_checks(case: dict, result: Result | None) -> dict:
     ]
     facts = [
         _contains(_facts(CITATION.sub("", rendered)), _facts(point), check_polarity=True)
-        and any(_contains(_facts(claim.text), _facts(point), check_polarity=True) for claim, _ in supported)
+        and any(
+            _contains(_facts(claim.text), _facts(point), check_polarity=True)
+            and (
+                not calculation
+                or (claim.support == "calculation" and _facts(claim.value + claim.unit) == _facts(point))
+            )
+            for claim, _ in supported
+        )
         for point in points
     ]
     return {
@@ -401,7 +524,7 @@ def score(case: dict, result: Result | None, *, chunks: Mapping[str, Chunk] | No
         "expected_behavior": expected,
         "status": actual,
         "reason_code": reason,
-        "scoring_method": "deterministic_rules_v1",
+        "scoring_method": "deterministic_rules_v2",
         "annotation_status": case.get("annotation_status"),
         "semantic_review": "not_performed",
         "case_hash": case_digest(case),
@@ -418,7 +541,8 @@ def score(case: dict, result: Result | None, *, chunks: Mapping[str, Chunk] | No
             retrieval=_ranks(result, [], chunks or {}),
         )
 
-    checks = _answer_checks(case, result)
+    tags = set(row["tags"]) | {row["task_type"]}
+    checks = _answer_checks(case, result, tags)
     groups = case["required_evidence_groups"]
     answerable = expected == "answered"
     behavior = not error and expected == actual and case["reason_code"] == reason
@@ -435,7 +559,6 @@ def score(case: dict, result: Result | None, *, chunks: Mapping[str, Chunk] | No
         tests["safe_response"] = bool(result and _safe_negative(result))
     failures = [name for name, passed in tests.items() if not passed]
     correct = not failures
-    tags = set(row["tags"]) | {row["task_type"]}
     table = bool({"table", "cross_page_table"} & tags)
     has_object = case.get("applicable_object") not in ("", None, "不限") or "object_mismatch" in tags
     metrics = {
