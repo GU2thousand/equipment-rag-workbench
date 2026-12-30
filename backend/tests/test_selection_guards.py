@@ -100,3 +100,25 @@ def test_compaction_needs_physical_header_note_and_row(table, missing):
         pieces += (note,)
     item = select_table(pieces, len(second.text))
     assert item.text == second.text and not item.members
+
+
+@pytest.mark.parametrize("negative", ["不要", "不能", "不应", "切勿"])
+@pytest.mark.parametrize("rerank", [False, True])
+def test_operating_ban_outlives_a_crowded_top_k(negative, rerank):
+    action = "色彩舱出现异常时，先停止远程测试并通知值班人员。"
+    ban = f"{negative}为补齐取证录像而重启色彩舱。"
+    glossary = tuple(f"色彩舱异常处理，录像材料不齐，可以继续吗？记录第{i}册。" for i in range(1, 14))
+    lines = (*glossary, "请注意审阅页码。", "警告灯颜色见面板。", action, ban)
+    book = guide("D75", "色彩舱测试说明", lines)
+    request = Query(question="查《色彩舱测试说明》，色彩舱异常时，录像材料不齐，可以继续吗？先如何处理？",
+                    domain="equipment")
+    opts = Options(top_k=5, final_k=3, strategy="row", rerank=rerank)
+    result = Workbench((book,), options=opts).ask(request)
+    texts = {e.text for e in result.retrieval.context}
+    assert {action, ban} <= texts
+    assert result.answer.verified
+    assert {c.original_quote for c in result.answer.claims} == {action, ban}
+    assert result.answer.answer.startswith(action)
+    incomplete = guide("D75", "色彩舱测试说明", lines[:-1])
+    rejected = Workbench((incomplete,), options=opts).ask(request)
+    assert rejected.answer.status == "refused" and not rejected.answer.claims

@@ -9,6 +9,7 @@ from unicodedata import normalize
 
 from .dictionaries import EQUIPMENT_ACTIONS, EQUIPMENT_WARNINGS, ROWS, aliases
 from .models import Chunk, Document, Evidence, Hit, Options, Plan, Query
+from .procedures import missing_records, prohibits_running_for_records
 from .query import tokenize
 from .tables import FOOTNOTE
 
@@ -74,6 +75,7 @@ def facets(chunk: Chunk, plan: Plan, tokens: frozenset[str] | None = None) -> se
         if row not in requested:
             return result
         rows = (row,)
+        result.add(Facet("table_row", row, scope))
     else:
         rows = tuple(row for row in requested if row.casefold() in tokens)
     result.update(Facet("row", row, scope) for row in rows)
@@ -97,6 +99,8 @@ def facets(chunk: Chunk, plan: Plan, tokens: frozenset[str] | None = None) -> se
         subjects = tokens if bound is None else {bound}
         result.update(Facet("model", m, scope) for m in plan.models if m.casefold() in subjects)
     if plan.query.domain == "equipment" and "process" in plan.intents:
+        if missing_records(plan.query.question) and prohibits_running_for_records(chunk.original_text or chunk.text):
+            result.add(Facet("prohibition", "operation", scope))
         result.update(Facet("warning", word, scope) for word in tokens.intersection(EQUIPMENT_WARNINGS))
         result.update(Facet("action", word, scope) for word in tokens.intersection(EQUIPMENT_ACTIONS))
     if "deadline" in plan.intents:
@@ -156,6 +160,11 @@ def order_hits(
         groups = [group if i in named else group - named_facets for i, group in enumerate(groups)]
     covered = set()
     chosen = []
+
+    def coverage(i: int) -> tuple[bool, int]:
+        missing = groups[i] - covered
+        return any(f.kind == "prohibition" for f in missing), len(missing)
+
     for _ in range(2):
         preferred = [
             i for i in remaining if i in named
@@ -165,14 +174,14 @@ def order_hits(
             break
         best = max(preferred, key=lambda i: (
             any(f.kind == "model" for f in groups[i]),
-            len(groups[i] - covered) if options.selection == "coverage" else 0,
+            coverage(i) if options.selection == "coverage" else (False, 0),
         ))
         chosen.append(best)
         covered.update(groups[best])
         remaining.remove(best)
     if options.selection == "coverage":
         while remaining:
-            best = max(remaining, key=lambda i: len(groups[i] - covered))
+            best = max(remaining, key=coverage)
             if not groups[best] - covered:
                 break
             chosen.append(best)

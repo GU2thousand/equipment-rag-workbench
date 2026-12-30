@@ -25,6 +25,7 @@ from .claims import (
 from .dictionaries import ATTRIBUTES, CIVIC_TOPICS, OBJECTS, ROWS, aliases
 from .eligibility import valid_on
 from .models import Answer, Chunk, Claim, Document, Evidence, Options, Plan
+from .procedures import OPERATING, PROHIBITION, RECORDS, missing_records, prohibits_running_for_records
 from .provider import StreamAdapter
 
 SemanticVerifier = Callable[[Claim, Chunk, Plan], bool]
@@ -54,9 +55,6 @@ _ERRORS = {
 _HAZARD = re.compile(r"异常|危险|故障|事故|安全|应急|冒烟|起火|漏电|焦味|烧焦|异味|过热|风险")
 _PRIORITY = re.compile(r"优先|首先|立即|第一时间|先(?!生)|首要|立刻")
 _ACTION = re.compile(r"安全|停止|停机|停用|断电|切断|关闭|隔离|撤离|疏散|远离|保护|关停|断开|报警")
-_FILING = re.compile(r"取证|凭证|证据|留存|保留|拍照|录像|记录|登记|存档|归档|截图|资料|材料|补证|补录|日志")
-_COLLECT = re.compile(r"为.{0,8}(?:材料|资料|记录|日志|凭证|证据)|取证|补证|补录|拍照|录像|截图|留存|补齐|采集|收集")
-_PROHIBIT = re.compile(r"禁止|不得|严禁|不应|不可|不要|切勿|不能|勿")
 _FOLLOW = re.compile(
     r"(?:随后|然后|接着|之后|最后|再|并|同时|[，,。！；;、\n])[ \t　，,：:]*(?:立即|及时|请|应|须)?"
     r"(?:上报|报修|报告|通知|联系|提交|排查|检修|确认|复核|核对|检查|转交|隔离|疏散|撤离|切断|断电|报警"
@@ -66,8 +64,7 @@ _REMOTE_STOP = re.compile(r"(?:停止|中止|终止|暂停|结束|退出|断开)
 _NEGATED_STOP = re.compile(r"(?:不得|不要|不可|禁止|无需|不应|不能|勿|不必)(?:立即)?(?:停止|停机|断开|暂停|中止|终止)")
 _CONTACT = re.compile(r"联系|联络|通知|报修|上报|拨打|转交|转接|转至|交由")
 _NEXT = re.compile(r"随后|再|然后|同时|接着|并|之后")
-_RUN = re.compile(r"(?:运行|运转|开机|通电|启动|重启|复现|操作|试机|重试)(?!日志|记录|说明|手册|参数|状态|数据)")
-_RUN_OBJECT = re.compile(rf"{_RUN.pattern}\s*([\w.-]+)")
+_RUN_OBJECT = re.compile(rf"{OPERATING.pattern}\s*([\w.-]+)")
 _ROW_FIELDS = {"受理条件", "办理时限", "申请材料"}
 _TERMS = {domain: aliases(terms) for domain, terms in ATTRIBUTES.items()}
 _CIVIC_REQUEST = re.compile(
@@ -142,15 +139,6 @@ def _priority(text: str) -> bool:
     )
 
 
-def _unsafe_filing(text: str) -> bool:
-    warning = _PROHIBIT.search(text)
-    return bool(warning and _COLLECT.search(text) and _RUN.search(text, warning.end()))
-
-
-def _missing_records(question: str) -> bool:
-    return bool(_FILING.search(question) and re.search(r"缺|补|继续|不全|不足|不齐|未齐|没有", question))
-
-
 def _fields(claim: Claim, plan: Plan) -> set[str]:
     if claim.locator.table_id and claim.attribute == "例外":
         return {"例外"}
@@ -159,7 +147,7 @@ def _fields(claim: Claim, plan: Plan) -> set[str]:
     fields = attributes(claim.original_quote, plan)
     if _safety(plan) and _priority(claim.original_quote):
         fields.update(("安全", "故障", "操作步骤"))
-    if _unsafe_filing(claim.original_quote):
+    if prohibits_running_for_records(claim.original_quote):
         fields.add("服务材料")
     fields.add(claim.attribute)
     return fields
@@ -306,7 +294,7 @@ def _select(plan: Plan, sources: tuple[Origin, ...]) -> tuple[Claim, ...]:
     for claim in candidates:
         if (plan.query.domain == "equipment" and not safety
                 and not _HAZARD.search(plan.query.question)
-                and (_HAZARD.search(claim.text) or _unsafe_filing(claim.text) or _REMOTE_STOP.search(claim.text))):
+                and (_HAZARD.search(claim.text) or prohibits_running_for_records(claim.text) or _REMOTE_STOP.search(claim.text))):
             continue
         fields = _fields(claim, plan)
         if specific_exception and claim.claim_id not in matches:
@@ -334,11 +322,11 @@ def _select(plan: Plan, sources: tuple[Origin, ...]) -> tuple[Claim, ...]:
         if rows and fields & _ROW_FIELDS and claim.object not in rows and not calculation:
             relevant = False
         if safety:
-            relevant = _priority(claim.text) or _unsafe_filing(claim.text)
-            if _missing_records(plan.query.question):
+            relevant = _priority(claim.text) or prohibits_running_for_records(claim.text)
+            if missing_records(plan.query.question):
                 if _CONTACT.search(claim.text) and claim.chunk_id in remote and _NEXT.search(claim.text):
                     relevant = True
-            elif _FILING.search(claim.text) or (_CONTACT.search(claim.text) and _NEXT.search(claim.text)):
+            elif RECORDS.search(claim.text) or (_CONTACT.search(claim.text) and _NEXT.search(claim.text)):
                 relevant = True
         if relevant:
             selected.setdefault(key, claim)
@@ -377,7 +365,7 @@ def _procedure_complete(plan: Plan, claims: tuple[Claim, ...]) -> bool:
         return False
     if any(c.chunk_id == claims[0].chunk_id and _FOLLOW.match(c.original_quote) for c in claims[1:]):
         return False
-    first = _PROHIBIT.split(claims[0].original_quote, 1)[0]
+    first = PROHIBITION.split(claims[0].original_quote, 1)[0]
     requested = _hazard_subject(plan.query.question)
     actual = _hazard_subject(first)
     if not plan.models and requested not in actual and actual not in requested:
@@ -386,7 +374,7 @@ def _procedure_complete(plan: Plan, claims: tuple[Claim, ...]) -> bool:
         quote = claim.original_quote
         if not same_device(first, quote):
             return False
-        for warning in _PROHIBIT.finditer(quote):
+        for warning in PROHIBITION.finditer(quote):
             clauses = re.split(r"[，,。！？；;：:]", quote[:warning.start()])
             subjects = [_hazard_subject(clause) for clause in clauses]
             actor = clauses[-1].strip()
@@ -403,12 +391,12 @@ def _procedure_complete(plan: Plan, claims: tuple[Claim, ...]) -> bool:
     if not _FOLLOW.search(rest):
         return False
     question = plan.query.question
-    if _FILING.search(question):
-        if not _FILING.search(text):
+    if RECORDS.search(question):
+        if not RECORDS.search(text):
             return False
-        if _missing_records(question):
+        if missing_records(question):
             return bool(_REMOTE_STOP.search(text) and _CONTACT.search(text)
-                        and any(_unsafe_filing(c.text) for c in claims))
+                        and any(prohibits_running_for_records(c.text) for c in claims))
     return True
 
 

@@ -1,3 +1,5 @@
+from datetime import date
+
 import pytest
 from rag_app.core.models import Chunk, Document, Hit, Locator, Options, Plan, Query
 from rag_app.core.selection import select_context
@@ -256,3 +258,28 @@ def test_explicit_calculation_rule_survives_title_score_gap_when_required_is_emp
     )
     context, _ = select_context(ranked, request, Options(rerank=True), chunks=tuple(h.chunk for h in ranked))
     assert context[0].text == rule
+
+
+def test_compared_table_rows_are_not_replaced_by_prose_mentions():
+    query = Query(question="两年续期时限分别是多久？", compare_dates=(date(2024, 8, 9), date(2025, 8, 9)))
+    request = Plan(query=query, normalized=query.question, variants=(query.question,),
+                   intents=("table", "compare"), required=("办理时限",), entities={"row": ("续期",)})
+
+    def version(key, label, score, cells=()):
+        sample = hit(key, label, cells=cells, headers=("项目", "办理时限") if cells else ())
+        doc = sample.chunk.document.model_copy(update={"domain": "civic", "document_id": key[-1]})
+        return sample.model_copy(update={"chunk": sample.chunk.model_copy(update={"document": doc}),
+                                         "rerank_score": score})
+
+    ranked = (
+        version("text1", "续期办理时限以当年窗口公告为准", .91),
+        version("row2", "项目 | 办理时限\n续期 | 4天", .85, ("续期", "4天")),
+        version("row1", "项目 | 办理时限\n续期 | 6天", .21, ("续期", "6天")),
+        version("other1", "项目 | 办理时限\n信息变更 | 1天", .20, ("信息变更", "1天")),
+    )
+    opts = Options(rerank=True, final_k=2)
+    context, _ = select_context(ranked, request, opts)
+    assert set(ids(context)) == {"row1", "row2"}
+    limited, excluded = select_context(ranked, request, opts.model_copy(update={"threshold": .5}))
+    assert "row1" not in ids(limited)
+    assert {"chunk_id": "row1", "reason": "below_threshold"} in excluded
