@@ -289,3 +289,35 @@ def test_a_shared_header_does_not_become_a_physical_quote_on_the_next_page():
     checks = continued_grade("220", source=True, wanted="额定电压（V）")["checks"]
     assert checks["supported"] == 2
     assert checks["context"] == checks["citations"] == [False]
+
+@pytest.mark.parametrize(
+    ("variant", "valid"),
+    [
+        ("printed", True), ("path", False), ("missing", False), ("different", False),
+        ("row_only", False), ("duplicates", False), ("no_table", False),
+    ],
+)
+def test_physical_worksheet_heading_and_row_must_agree(variant, valid):
+    leaf, raw = ROW.text.splitlines()
+    labels = tuple("线上 / " + part for part in ROW.headers)
+    if variant == "duplicates":
+        labels = (*labels[:-1], "线下 / 受理条件")
+    printed = {
+        "path": " | ".join(labels),
+        "missing": "",
+        "different": leaf.replace("受理条件", "受理地区"),
+        "duplicates": leaf.replace("材料", "受理条件"),
+    }.get(variant, leaf)
+    location = Locator(sheet_name="流程", row=4, cell_range="A4:D4", table_id=None if variant == "no_table" else "a")
+    text = f"{printed}\n{raw}" if variant != "row_only" else " | ".join(labels) + "\n" + raw
+    row = ROW.model_copy(update={
+        "locator": location, "printed_header": "" if variant == "row_only" else printed,
+        "text": text, "original_text": raw, "char_range": (0, len(raw)), "headers": labels,
+    })
+    term = TERM.model_copy(update={"locator": location, "original_quote": raw if variant == "row_only" else text})
+    case = dict(CASE, gold_answer_points=["5工作日"], required_evidence_groups=[
+        {"any_of": [{"document_id": row.document.document_id, "sheet_name": "流程", "row": 4, "quote": raw}]}
+    ])
+    graded = score(case, run(answered(term), chunks=(row,)), chunks={row.chunk_id: row})
+    assert graded["correct"] is valid
+    assert graded["checks"]["supported"] == int(valid)

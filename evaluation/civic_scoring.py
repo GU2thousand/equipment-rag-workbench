@@ -105,11 +105,17 @@ def _contains(text: str, part: str, *, check_polarity: bool = False) -> bool:
     return all(not NEGATION.search(text[: m.start()]) for m in matches)
 
 
+def _column_headers(chunk: Chunk) -> tuple[str, ...]:
+    if chunk.locator.sheet_name:
+        return tuple(name.rsplit(" / ", 1)[-1] for name in chunk.headers)
+    return chunk.headers
+
+
 def _separate_header(chunk: Chunk) -> bool:
     return bool(
         chunk.cells
         and (chunk.printed_header is not None or chunk.char_range is not None)
-        and chunk.printed_header != " | ".join(chunk.headers)
+        and chunk.printed_header != " | ".join(_column_headers(chunk))
     )
 
 
@@ -147,8 +153,9 @@ def _first_page_header(header: Chunk, row: Chunk) -> bool:
     )
 
 
-def _matches(group: dict, chunk: Chunk, visible: str, headers: tuple[Chunk, ...] | None = None) -> bool:
-    """Ranks use the indexed projection. Context and citations supply authorized physical headers."""
+def _matches(
+    group: dict, chunk: Chunk, visible: str, headers: tuple[Chunk, ...] = (), *, indexed: bool = False
+) -> bool:
     for ref in group["any_of"]:
         if ref["document_id"] != chunk.document.document_id:
             continue
@@ -165,7 +172,7 @@ def _matches(group: dict, chunk: Chunk, visible: str, headers: tuple[Chunk, ...]
             return True
         if not _separate_header(chunk) or not chunk.original_text or chunk.original_text not in visible:
             continue
-        if headers is None:
+        if indexed:
             projected = " | ".join(chunk.headers) + "\n" + chunk.original_text
             if quote == _normalize(projected) and projected in visible:
                 return True
@@ -201,7 +208,11 @@ def _ranks(result: Result | None, groups: list, chunks: Mapping[str, Chunk]) -> 
             "available": name == "final" or bool(ordered),
             "first_ranks": [
                 min(
-                    (rank for rank, chunk in ordered if chunk and _matches(group, chunk, chunk.text)),
+                    (
+                        rank
+                        for rank, chunk in ordered
+                        if chunk and _matches(group, chunk, chunk.text, indexed=True)
+                    ),
                     default=None,
                 )
                 for group in groups
@@ -268,7 +279,10 @@ def _table_support(claim: Claim, chunk: Chunk, quote: str, text: str) -> bool:
     value = _facts(claim.value)
     unit = _normalize(claim.unit)
     attribute = _normalize(claim.attribute)
-    subject = _normalize(next((c for h, c in zip(chunk.headers, chunk.cells) if "型号" in h), chunk.cells[0]))
+    headers = _column_headers(chunk)
+    if len(set(headers)) != len(headers):
+        return False
+    subject = _normalize(next((c for h, c in zip(headers, chunk.cells) if "型号" in h), chunk.cells[0]))
     key = ROW_NAMES.get(subject, subject) if chunk.document.domain == "civic" else subject
     if not subject or _normalize(claim.object) != key or subject not in quote or subject not in text:
         return False
@@ -278,8 +292,12 @@ def _table_support(claim: Claim, chunk: Chunk, quote: str, text: str) -> bool:
     if subject not in rest or rest.replace(subject, "", 1).strip("的为是:,。;()"):
         return False
     separate = _separate_header(chunk)
-    if chunk.printed_header is not None or chunk.char_range is not None:
-        heading = " | ".join(chunk.headers)
+    if chunk.printed_header is not None or chunk.char_range is not None or headers != chunk.headers:
+        heading = " | ".join(headers)
+        if chunk.locator.sheet_name and (
+            not chunk.locator.table_id or not chunk.locator.row or chunk.printed_header != heading
+        ):
+            return False
         row = " | ".join(chunk.cells)
         if (
             chunk.original_text != row
