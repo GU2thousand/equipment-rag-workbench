@@ -26,8 +26,13 @@ _CHAPTER = re.compile(
     r"^第[一二三四五六七八九十百零〇\d]+([编章节条款])|^(?:chapter|section)\s+\d+|"
     r"^\d+(?:[.．]\d+)*[.．、]\s*[^\d\s]", re.IGNORECASE,
 )
+_DECIMAL_SECTION = re.compile(r"^\d+(?:[.．]\d+)+(?=\s+[^\d\s])")
 _ITEM = re.compile(r"^(?:[一二三四五六七八九十]+、|[（(][一二三四五六七八九十]+[）)]|(?:事项|子项)[：:])")
 _NUMBER = re.compile(r"-?\d+(?:\.\d+)?%?")
+_COLUMN_SUFFIXES = (
+    "名称", "编号", "类别", "类型", "事项", "地区", "人群", "对象", "范围", "条件", "材料", "要求",
+    "机构", "部门", "单位", "地点", "地址", "电话", "期限", "时限", "日期", "方式", "标准", "金额",
+)
 
 
 def normalize(text: str) -> str:
@@ -47,9 +52,19 @@ def is_caption(text: str) -> bool:
     return len(text) <= 120 and bool(_CAPTION.fullmatch(text.strip()))
 
 
+def _chapter_level(text: str) -> int | None:
+    if chapter := _CHAPTER.match(text):
+        return {"编": 1, "章": 2, "节": 3, "条": 4, "款": 5}.get(chapter[1], 2)
+    section = _DECIMAL_SECTION.match(text)
+    if section and not _UNIT.match(text, section.end()):
+        return 2
+    return None
+
+
 def continues_note(previous: str, following: str) -> bool:
     return (not previous.endswith(("。", "！", "？", ".", "!", "?"))
-            and not any(pattern.match(following) for pattern in (FOOTNOTE, _CHAPTER, _ITEM, _PAGE, _CAPTION)))
+            and not _chapter_level(following)
+            and not any(pattern.match(following) for pattern in (FOOTNOTE, _ITEM, _PAGE, _CAPTION)))
 
 
 def expand(rows: list[list[tuple[str, int, int]]]) -> tuple[list[tuple[str, ...]], int]:
@@ -95,16 +110,19 @@ class _Table:
     note_page: int | None = None
 
     def matches_data(self, values: tuple[str, ...]) -> bool:
-        labels = {_label(h) for h in self.headers}
-        if any(_label(v) in labels or unit(v) for v in values):
+        labels = tuple(map(_label, self.headers))
+        candidates = tuple(map(_label, values))
+        if any(v in labels for v in candidates) or any(map(unit, values)):
             return False
         numeric = [i for i, v in enumerate(self.last_row) if _NUMBER.fullmatch(v)]
         if numeric:
             return all(_NUMBER.fullmatch(values[i]) for i in numeric)
+        if sum(value.endswith(_COLUMN_SUFFIXES) for value in candidates) >= 2:
+            return False
         return all(
-            value and _label(header) not in _label(value)
-            and abs(len(value) - len(sample)) < abs(len(value) - len(header))
-            for header, sample, value in zip(self.headers, self.last_row, values)
+            value and header not in value
+            and (len(value) == len(sample) or abs(len(value) - len(sample)) < abs(len(value) - len(header)))
+            for header, sample, value in zip(labels, map(_label, self.last_row), candidates)
         )
 
     def continuation(self, page: int | None, title: str, positions: tuple[float, ...],
@@ -164,12 +182,8 @@ class Layout:
         if at.page_number and _PAGE.fullmatch(value):
             self._add(value, at, "page_marker")
             return
-        if kind == "text":
-            chapter = _CHAPTER.match(value)
-            if chapter and not level:
-                level = {"编": 1, "章": 2, "节": 3, "条": 4, "款": 5}.get(chapter[1], 2)
-            if _ITEM.match(value) and not level:
-                level = 5
+        if kind == "text" and not level:
+            level = _chapter_level(value) or (5 if _ITEM.match(value) else None)
         if level:
             self.headings = {k: v for k, v in self.headings.items() if k < level}
             self.headings[level] = value[:160]

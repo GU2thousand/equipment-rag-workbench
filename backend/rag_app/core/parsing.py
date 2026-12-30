@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .models import Block, Document, Locator, Parsed
 from .tables import FOOTNOTE, MAX_CELLS, MAX_CHARS, Layout, continues_note, expand
 
-PARSER_VERSION = "native-v4"
+PARSER_VERSION = "native-v5"
 MAX_BYTES = 16 * 1024 * 1024
 MIN_CONFIDENCE = 0.8
 
@@ -151,6 +151,22 @@ def _pdf(layout: Layout, data: bytes, provider: VisionProvider | None, retries: 
     return scanned
 
 
+_INLINE = html.defs.phrase_tags | html.defs.font_style_tags | {
+    "a", "bdi", "bdo", "br", "font", "img", "mark", "q", "span", "sub", "sup", "time", "wbr",
+}
+
+
+def _table_tail(table) -> str:
+    parts = [table.tail or ""]
+    for sibling in table.itersiblings():
+        if isinstance(sibling.tag, str):
+            if sibling.tag not in _INLINE:
+                break
+            parts.append(sibling.text_content())
+        parts.append(sibling.tail or "")
+    return "".join(parts).strip()
+
+
 def _html(layout: Layout, data: bytes) -> None:
     root = html.document_fromstring(data, parser=html.HTMLParser(encoding="utf-8", no_network=True))
     for node in root.xpath("//script|//style|//template|//noscript|//head|//*[@hidden]"):
@@ -173,8 +189,7 @@ def _html(layout: Layout, data: bytes) -> None:
                              for c in cells])
             grid, inferred = expand(rows)
             layout.table(grid, at, title=node.xpath("string(./caption)").strip(), depth=depth or inferred)
-            if node.tail:
-                layout.text(node.tail.strip(), at)
+            layout.text(_table_tail(node), at)
         elif not any(child.tag in tags for child in node.iterdescendants()):
             layout.text(node.text_content().strip(), at, level=int(node.tag[1]) if node.tag.startswith("h") else None)
     if not layout.blocks:
