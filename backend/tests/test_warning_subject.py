@@ -80,3 +80,29 @@ def test_device_mentioned_in_follow_up_is_not_the_subject_of_the_stop():
 
 def test_generic_condition_cannot_override_an_explicit_run_target():
     rejected(ask("记录不全时，不得为补齐记录继续运行排风扇。"))
+
+
+@pytest.mark.parametrize("warning", [
+    "不可删除录像，允许重启升降机。",
+    "不得清空记录，但可以继续运行。",
+    "不要为补录录像而暂停，仍可运行。",
+    "严禁补录期间关闭录像，重启须报备。",
+    "禁止删除截图后重启升降机。",
+    "不可忘记录像并继续运转。",
+    "不可为补齐记录停止运行。",
+    "不得为录像中断运行。",
+    "禁止为收集证据而停止操作。",
+    "不得为补录记录，允许用户继续开机。",
+])
+def test_ban_must_govern_the_run_action(warning):
+    rejected(ask(warning))
+
+
+@pytest.mark.parametrize("warning", [
+    "不可为补录录像而重启升降机。",
+    "不得为了收集报修记录，要求操作员在异常时继续运行。",
+    "禁止为了拍照，反复启动升降机。",
+    "不要为取证重新开机。",
+])
+def test_record_collection_is_the_purpose_of_the_prohibited_run(warning):
+    supported(ask(warning), warning)

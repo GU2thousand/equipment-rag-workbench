@@ -122,3 +122,8 @@ def test_operating_ban_outlives_a_crowded_top_k(negative, rerank):
     incomplete = guide("D75", "色彩舱测试说明", lines[:-1])
     rejected = Workbench((incomplete,), options=opts).ask(request)
     assert rejected.answer.status == "refused" and not rejected.answer.claims
+    unrelated = f"{negative}覆盖录像，允许重启色彩舱。"
+    other = guide("D75", "色彩舱测试说明", (*lines[:-1], unrelated))
+    permitted = Workbench((other,), options=opts).ask(request)
+    assert permitted.retrieval.context[0].text != unrelated
+    assert permitted.answer.status == "refused" and not permitted.answer.claims
