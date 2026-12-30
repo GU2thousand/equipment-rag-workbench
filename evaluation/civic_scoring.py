@@ -5,15 +5,17 @@ import json
 import re
 import unicodedata
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 
 from rag_app.core.calculations import CalculationError, compute
-from rag_app.core.dictionaries import EQUIPMENT
-from rag_app.core.models import Chunk, Claim, Locator, Result
+from rag_app.core.dictionaries import CIVIC, EQUIPMENT, ROWS, aliases
+from rag_app.core.models import Chunk, Claim, Locator, Plan, Result
 from rag_app.core.selection import child_only, compact_table, in_scope
+from rag_app.core.tables import FOOTNOTE
 
 LANES = ("dense", "bm25", "fused", "reranked", "final")
 CUTOFFS = (1, 3, 5, 10)
+ROW_NAMES = aliases(ROWS)
 NEGATION = re.compile(
     r"(?:并非|不是|无需|无须|不需|不必|不用|不得|禁止|不能|不含|不予|不|未|非|无|免交|免于)[再另行需须可要提交提供办理满足超过为包括列入]{0,10}$"
 )
@@ -103,7 +105,17 @@ def _contains(text: str, part: str, *, check_polarity: bool = False) -> bool:
     return all(not NEGATION.search(text[: m.start()]) for m in matches)
 
 
+def _separate_header(chunk: Chunk) -> bool:
+    return bool(
+        chunk.cells
+        and (chunk.printed_header is not None or chunk.char_range is not None)
+        and chunk.printed_header != " | ".join(chunk.headers)
+    )
+
+
 def _source_text(chunk: Chunk) -> str:
+    if _separate_header(chunk):
+        return _normalize(chunk.original_text)
     text = _normalize(chunk.text)
     if chunk.footnotes:
         original = _normalize(chunk.original_text)
@@ -114,7 +126,29 @@ def _source_text(chunk: Chunk) -> str:
     return text
 
 
-def _matches(group: dict, chunk: Chunk, visible: str) -> bool:
+def _first_page_header(header: Chunk, row: Chunk) -> bool:
+    first, at = header.locator, row.locator
+    return bool(
+        first.table_id
+        and first.table_id == at.table_id
+        and at.page_range
+        and first.page_number == at.page_range[0]
+        and (not first.page_range or first.page_range == at.page_range)
+        and at.page_number
+        and first.page_number < at.page_number <= at.page_range[1]
+        and first.slide_number == at.slide_number
+        and first.sheet_name == at.sheet_name
+        and header.document == row.document
+        and header.parent_id == row.parent_id
+        and not header.cells
+        and header.headers == row.headers
+        and (not header.units or header.units == row.units)
+        and header.original_text == header.text
+    )
+
+
+def _matches(group: dict, chunk: Chunk, visible: str, headers: tuple[Chunk, ...] | None = None) -> bool:
+    """Ranks use the indexed projection. Context and citations supply authorized physical headers."""
     for ref in group["any_of"]:
         if ref["document_id"] != chunk.document.document_id:
             continue
@@ -128,6 +162,18 @@ def _matches(group: dict, chunk: Chunk, visible: str) -> bool:
             continue
         quote = _normalize(ref["quote"])
         if _contains(_source_text(chunk), quote) and _contains(_normalize(visible), quote):
+            return True
+        if not _separate_header(chunk) or not chunk.original_text or chunk.original_text not in visible:
+            continue
+        if headers is None:
+            projected = " | ".join(chunk.headers) + "\n" + chunk.original_text
+            if quote == _normalize(projected) and projected in visible:
+                return True
+        elif any(
+            _first_page_header(header, chunk)
+            and quote == _normalize(header.original_text + "\n" + chunk.original_text)
+            for header in headers
+        ):
             return True
     return False
 
@@ -223,61 +269,79 @@ def _table_support(claim: Claim, chunk: Chunk, quote: str, text: str) -> bool:
     unit = _normalize(claim.unit)
     attribute = _normalize(claim.attribute)
     subject = _normalize(next((c for h, c in zip(chunk.headers, chunk.cells) if "型号" in h), chunk.cells[0]))
-    if not subject or _normalize(claim.object) != subject or subject not in quote or subject not in text:
+    key = ROW_NAMES.get(subject, subject) if chunk.document.domain == "civic" else subject
+    if not subject or _normalize(claim.object) != key or subject not in quote or subject not in text:
         return False
     if attribute not in text or not _contains(text, _facts(claim.value + claim.unit), check_polarity=True):
         return False
     rest = text.replace(_facts(claim.value + claim.unit), "", 1).replace(attribute, "", 1)
-    if rest.replace(subject, "", 1).strip("的为是:,。;()"):
+    if subject not in rest or rest.replace(subject, "", 1).strip("的为是:,。;()"):
         return False
+    separate = _separate_header(chunk)
+    if chunk.printed_header is not None or chunk.char_range is not None:
+        heading = " | ".join(chunk.headers)
+        row = " | ".join(chunk.cells)
+        if (
+            chunk.original_text != row
+            or chunk.char_range != (0, len(row))
+            or chunk.text != "\n".join((heading, row, *chunk.footnotes))
+            or claim.original_quote != (row if separate else heading + "\n" + row)
+        ):
+            return False
     label = _column_pattern(attribute, unit)
     for i, (header, cell) in enumerate(zip(chunk.headers, chunk.cells)):
         column = _normalize(header.rsplit(" / ", 1)[-1])
-        if not label.fullmatch(column) or _facts(cell) not in quote or attribute not in quote:
+        if (
+            not label.fullmatch(column)
+            or _normalize(cell) not in quote
+            or (not separate and attribute not in quote)
+        ):
             continue
         if value != _facts(cell) and value + unit != _facts(cell):
             continue
         declared = chunk.units[i] if i < len(chunk.units) else ""
         if declared and unit != _normalize(declared):
             continue
-        if unit and (unit not in quote or unit not in column + _facts(cell)):
+        if unit and ((not separate and unit not in quote) or unit not in column + _facts(cell)):
             continue
         return True
     return False
 
 
-def _header_support(claim: Claim, header: Chunk, supported: list[tuple[Claim, Chunk]]) -> bool:
-    first = header.locator.page_number
-    if (
-        not first
-        or not header.locator.table_id
-        or header.cells
-        or not claim.unit
-        or claim.unit not in claim.value
-        or not (header.original_text == header.text == claim.original_quote)
-    ):
+def _needs_header(term: Claim, row: Chunk) -> bool:
+    if term.support != "table" or not term.unit or not _separate_header(row):
         return False
+    at = row.locator
+    if not at.page_range or not at.page_number or at.page_number == at.page_range[0]:
+        return False
+    printed = (row.printed_header or "").split(" | ")
+    column = _column_pattern(term.attribute, term.unit)
+    for i, (label, cell) in enumerate(zip(row.headers, row.cells)):
+        if column.fullmatch(_normalize(label.rsplit(" / ", 1)[-1])) and _facts(cell) == _facts(term.value):
+            return not (
+                len(printed) == len(row.headers)
+                and i < len(row.repeated_units)
+                and row.repeated_units[i] == term.unit
+                and term.unit in printed[i]
+                and column.fullmatch(_normalize(printed[i]))
+            )
+    return False
+
+
+def _header_rows(claim: Claim, header: Chunk, supported: list[tuple[Claim, Chunk]]) -> Iterator[Claim]:
+    if not claim.unit or claim.unit not in claim.value or header.original_text != claim.original_quote:
+        return
     printed = [part.strip() for part in re.split(r"\||\t", header.original_text.strip("|"))]
     if len(printed) != len(header.headers):
-        return False
+        return
     column = _column_pattern(claim.object, claim.unit)
     for term, row in supported:
-        at = row.locator
         if (
             term.support != "table"
             or term.attribute != claim.object
             or term.unit != claim.unit
             or term.effective_date != claim.effective_date
-            or row.document != header.document
-            or row.parent_id != header.parent_id
-            or at.table_id != header.locator.table_id
-            or not at.page_range
-            or (header.locator.page_range and header.locator.page_range != at.page_range)
-            or at.page_range[0] != first
-            or not at.page_number
-            or not first < at.page_number <= at.page_range[1]
-            or row.headers != header.headers
-            or (header.units and header.units != row.units)
+            or not _first_page_header(header, row)
         ):
             continue
         for i, (label, cell) in enumerate(zip(row.headers, row.cells)):
@@ -285,10 +349,10 @@ def _header_support(claim: Claim, header: Chunk, supported: list[tuple[Claim, Ch
                 printed[i] == claim.value
                 and printed[i] in label.split(" / ")
                 and column.fullmatch(_normalize(label.rsplit(" / ", 1)[-1]))
-                and cell == term.value
+                and _facts(cell) == _facts(term.value)
             ):
-                return True
-    return False
+                yield term
+                break
 
 
 def _comparison_prefix(result: Result, chunk: Chunk) -> str:
@@ -339,6 +403,14 @@ def _parameter_support(claim: Claim, text: str, models: tuple[str, ...]) -> bool
     return bool(re.search(rf"(?:{label})(?:为|是|:|约为|=)?{amount}{unit}(?:[,;、。!]|$)", text))
 
 
+def _exception_in_scope(plan: Plan, chunk: Chunk) -> bool:
+    return all(
+        str(getattr(chunk.locator, field)) in allowed
+        for field in ("page_number", "slide_number")
+        if (allowed := plan.entities.get("exception_" + field))
+    )
+
+
 def _supported(claim: Claim, result: Result, chunk: Chunk, visible: str, *, shared: bool) -> bool:
     document = chunk.document
     if (
@@ -357,6 +429,11 @@ def _supported(claim: Claim, result: Result, chunk: Chunk, visible: str, *, shar
         return False
     quote = _normalize(claim.original_quote)
     text = _normalize(claim.text)
+    if not _exception_in_scope(result.plan, chunk) and (
+        claim.attribute == "例外"
+        or (claim.support == "extractive" and any(term in quote for term in CIVIC["例外"]))
+    ):
+        return False
     if (
         not text
         or not _contains(_source_text(chunk), quote, check_polarity=True)
@@ -370,6 +447,8 @@ def _supported(claim: Claim, result: Result, chunk: Chunk, visible: str, *, shar
     if claim.attribute == "表头单位":
         return claim.support == "extractive" and text == _normalize(f"表头为“{claim.value}”。")
     if claim.support == "table":
+        if (rows := result.plan.entities.get("row")) and claim.object not in rows:
+            return False
         return _table_support(claim, chunk, quote, _facts(text))
     if claim.support == "calculation":
         value = _facts(claim.value + claim.unit)
@@ -500,33 +579,39 @@ def _bindings(result: Result, chunks: Mapping[str, Chunk] | None) -> dict[tuple[
             or not all(matches_source(c) for c in members)
         ):
             continue
+        compact = False
         if any(c.locator.table_id for c in members) and evidence.text != "\n".join(c.text for c in members):
-            if len({c.block_id for c in members}) != len(members) or not all(
-                in_scope(c, result.plan.query) for c in members
-            ):
+            if len({c.block_id for c in members}) != len(members):
                 continue
-            if evidence.text == compact_table(members):
-                for chunk in members:
-                    bindings[evidence.citation_id, chunk.chunk_id] = chunk, chunk.text
-                continue
-            if evidence.text != evidence.chunk.text or not all(
-                c == evidence.chunk
-                or (
-                    c.text == c.original_text
-                    and c.text in evidence.chunk.footnotes
-                    and c.text in evidence.text
+            compact = evidence.text == compact_table(members)
+            if not compact and (
+                evidence.text != evidence.chunk.text
+                or not all(
+                    c == evidence.chunk
+                    or (
+                        c.text == c.original_text
+                        and c.text in evidence.chunk.footnotes
+                        and c.text in evidence.text
+                    )
+                    for c in members
                 )
-                for c in members
             ):
                 continue
         for chunk in members:
+            if not in_scope(chunk, result.plan.query):
+                continue
+            if result.plan.sources and chunk.document.document_id not in result.plan.sources:
+                continue
+            if not chunk.cells and FOOTNOTE.match(chunk.text) and not _exception_in_scope(result.plan, chunk):
+                continue
             if chunk.document != evidence.chunk.document or chunk.parent_id != evidence.chunk.parent_id:
                 continue
             if chunk != evidence.chunk and not chunk.parent_id:
                 continue
-            if evidence.members and _normalize(chunk.text) not in _normalize(evidence.text):
+            visible = chunk.text if compact else evidence.text
+            if evidence.members and _normalize(chunk.text) not in _normalize(visible):
                 continue
-            bindings[evidence.citation_id, chunk.chunk_id] = chunk, evidence.text
+            bindings[evidence.citation_id, chunk.chunk_id] = chunk, visible
     return bindings
 
 
@@ -535,8 +620,10 @@ def _answer_checks(case: dict, result: Result | None, tags: set, chunks: Mapping
     points = case["gold_answer_points"]
     answer = result.answer if result else None
     bindings = _bindings(result, chunks) if result else {}
+    headers = tuple(c for c, _ in bindings.values() if c.headers and not c.cells)
     context = [
-        any(_matches(group, chunk, visible) for chunk, visible in bindings.values()) for group in groups
+        any(_matches(group, chunk, visible, headers) for chunk, visible in bindings.values())
+        for group in groups
     ]
     claims = answer.claims if answer else ()
     rendered = _normalize(answer.answer) if answer else ""
@@ -573,10 +660,18 @@ def _answer_checks(case: dict, result: Result | None, tags: set, chunks: Mapping
         ):
             supported.append((claim, chunk))
 
+    unit_sources = {}
+    bound_headers = set()
+    for claim, header in supported:
+        if claim.attribute == "表头单位":
+            for term in _header_rows(claim, header, supported):
+                bound_headers.add(claim)
+                unit_sources[term] = (header,)
     supported = [
         (claim, chunk)
         for claim, chunk in supported
-        if claim.attribute != "表头单位" or _header_support(claim, chunk, supported)
+        if (claim.attribute != "表头单位" or claim in bound_headers)
+        and (claim in unit_sources or not _needs_header(claim, chunk))
     ]
     calculation = "calculation" in tags
     if calculation and result and not _calculation_supported(result, supported, tags):
@@ -590,7 +685,11 @@ def _answer_checks(case: dict, result: Result | None, tags: set, chunks: Mapping
         claims and inline == declared == bound and len(answer.citations) == len(declared) and exact
     )
     citations = [
-        any(_matches(group, chunk, claim.original_quote) for claim, chunk in supported) for group in groups
+        any(
+            _matches(group, chunk, claim.original_quote, unit_sources.get(claim, ()))
+            for claim, chunk in supported
+        )
+        for group in groups
     ]
     facts = [
         _contains(_facts(CITATION.sub("", rendered)), _facts(point), check_polarity=True)

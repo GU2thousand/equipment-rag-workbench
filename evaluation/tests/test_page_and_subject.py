@@ -2,7 +2,15 @@ import pytest
 from rag_app.core.models import Evidence, Locator
 
 from evaluation.civic_scoring import score
-from evaluation.tests.test_civic_scoring import CASE, ROW, RULE, TERM, answered, claim, run
+from evaluation.tests.test_civic_scoring import (
+    CASE,
+    ROW,
+    RULE,
+    TERM,
+    answered,
+    claim,
+    run,
+)
 
 
 def row_grade(printed, subject, *, shown=None, requested=(), domain="civic"):
@@ -74,12 +82,12 @@ def test_aliases_do_not_authorize_another_subject_or_rewritten_display(subject, 
     assert checks["facts"] == checks["citations"] == [False]
 
 
-def location_grade(field, projection, *, page=None, exception=None):
+def location_grade(field, projection, *, page=None, exception=None, note_position=2):
     def at(number):
         return Locator(table_id="t", **{field: number})
 
     note = RULE.model_copy(
-        update={"locator": at(2), "text": "注：" + RULE.text, "original_text": "注：" + RULE.text}
+        update={"locator": at(note_position), "text": "注：" + RULE.text, "original_text": "注：" + RULE.text}
     )
     header, original = ROW.text.splitlines()
     row = ROW.model_copy(
@@ -122,14 +130,17 @@ def location_grade(field, projection, *, page=None, exception=None):
         CASE,
         required_evidence_groups=[
             {"any_of": [{"document_id": row.document.document_id, "quote": quote, field: position}]}
-            for quote, position in ((original, 1), (note.text, 2))
+            for quote, position in ((original, 1), (note.text, note_position))
         ],
     )
     return score(case, result.model_copy(update={"plan": plan}), chunks={c.chunk_id: c for c in members})
 
 
-@pytest.mark.parametrize("field", ["page_number", "slide_number"])
-@pytest.mark.parametrize("projection", ["direct", "expanded", "inline", "compact"])
+@pytest.mark.parametrize(
+    ("field", "projection"),
+    [("page_number", kind) for kind in ("direct", "expanded", "inline", "compact")]
+    + [("slide_number", kind) for kind in ("direct", "expanded", "inline")],
+)
 @pytest.mark.parametrize(
     ("scope", "supported"),
     [
@@ -149,3 +160,132 @@ def test_each_projection_keeps_only_allowed_physical_members(field, projection, 
     for name in ("context_recall", "citation_completeness", "citation_support", "fact_recall"):
         metric = scored["metrics"][name]
         assert (metric["numerator"], metric["denominator"]) == (sum(supported), 2)
+
+
+@pytest.mark.parametrize(
+    ("scope", "supported"),
+    [({"page": 1}, [True, True]), ({"page": 2}, [False, False]), ({"exception": 2}, [True, False])],
+)
+def test_compact_slide_preserves_the_physical_note_location(scope, supported):
+    graded = location_grade("slide_number", "compact", note_position=1, **scope)
+    assert graded["checks"]["citations"] == supported
+    assert graded["checks"]["supported"] == sum(supported)
+    assert graded["checks"]["bindings"] == 2
+
+
+@pytest.mark.parametrize(
+    "scope", [{}, {"exception": 2}, {"exception": 1}, {"page": 1}, {"page": 2}, {"page": 3}]
+)
+def test_compact_table_cannot_join_a_row_and_note_across_slides(scope):
+    graded = location_grade("slide_number", "compact", **scope)
+    assert not graded["correct"]
+    assert graded["checks"]["context"] == graded["checks"]["citations"] == [False, False]
+    assert graded["checks"]["supported"] == 0 and graded["checks"]["bindings"] == 2
+
+
+def continued_grade(
+    cell,
+    *,
+    printed="型号 | 额定电压 | 重量",
+    repeated="",
+    source=False,
+    page=None,
+    fake_header=False,
+    wanted=None,
+    row_changes=None,
+):
+    doc = ROW.document.model_copy(update={"domain": "equipment"})
+    at = Locator(table_id="voltage", page_range=(1, 2), page_number=1)
+    labels = ("型号", "额定电压（V）", "重量（kg）")
+    values = ("X420", cell, "8")
+    heading, original = " | ".join(labels), " | ".join(values)
+    header = ROW.model_copy(
+        update={
+            "document": doc,
+            "locator": at,
+            "chunk_id": "head",
+            "block_id": "h",
+            "cells": (),
+            "text": heading,
+            "original_text": heading,
+            "headers": labels,
+            "units": ("", "V", "kg"),
+        }
+    )
+    row = header.model_copy(
+        update={
+            "locator": at.model_copy(update={"page_number": 2}),
+            "chunk_id": "row",
+            "block_id": "r",
+            "text": heading + "\n" + original,
+            "original_text": original,
+            "cells": values,
+            "char_range": (0, len(original)),
+            "printed_header": printed,
+            "repeated_units": ("", repeated, ""),
+        }
+    )
+    if row_changes:
+        row = row.model_copy(update=row_changes)
+    term = claim(
+        row,
+        support="table",
+        object="X420",
+        attribute="额定电压",
+        value="220",
+        unit="V",
+        original_quote=row.text if fake_header else original,
+        text="X420的额定电压为220V。",
+    )
+    unit = claim(
+        header,
+        "c2",
+        object="额定电压",
+        attribute="表头单位",
+        value=labels[1],
+        unit="V",
+        text="表头为“额定电压（V）”。",
+    )
+    result = run(
+        answered(term, unit) if source else answered(term), chunks=(row, header) if source else (row,)
+    )
+    query = result.plan.query.model_copy(update={"domain": "equipment", "page_number": page})
+    case = dict(
+        CASE,
+        gold_answer_points=["220V"],
+        required_evidence_groups=[
+            {"any_of": [{"document_id": doc.document_id, "quote": wanted or original, "page_number": 2}]}
+        ],
+    )
+    return score(case, result.model_copy(update={"plan": result.plan.model_copy(update={"query": query})}))
+
+
+@pytest.mark.parametrize(
+    ("cell", "options", "supported", "total"),
+    [
+        ("220V", {"page": 2}, 1, 1),
+        ("220V", {"page": 2, "printed": ""}, 1, 1),
+        ("220", {"page": 2, "printed": "型号 | 额定电压（V） | 重量", "repeated": "V"}, 1, 1),
+        ("220", {"source": True}, 2, 2),
+        ("220", {"source": True, "page": 2}, 0, 2),
+        ("220", {"page": 2}, 0, 1),
+        ("220", {"page": 2, "repeated": "V"}, 0, 1),
+        ("220", {"page": 2, "printed": "型号 | 额定电压 | 重量（V）", "repeated": "V"}, 0, 1),
+        ("220V", {"page": 2, "fake_header": True}, 0, 1),
+        ("220V", {"page": 2, "printed": None, "fake_header": True}, 0, 1),
+        ("220", {"source": True, "fake_header": True}, 0, 2),
+        ("220V", {"page": 2, "row_changes": {"char_range": (1, 15)}}, 0, 1),
+        ("220V", {"page": 2, "row_changes": {"text": "型号 | 非电压 | 重量\nX420 | 220V | 8"}}, 0, 1),
+    ],
+)
+def test_continued_row_only_cites_the_unit_where_it_is_printed(cell, options, supported, total):
+    graded = continued_grade(cell, **options)
+    assert graded["correct"] is (supported == total)
+    support = graded["metrics"]["citation_support"]
+    assert (support["numerator"], support["denominator"]) == (supported, total)
+
+
+def test_a_shared_header_does_not_become_a_physical_quote_on_the_next_page():
+    checks = continued_grade("220", source=True, wanted="额定电压（V）")["checks"]
+    assert checks["supported"] == 2
+    assert checks["context"] == checks["citations"] == [False]
