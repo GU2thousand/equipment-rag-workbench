@@ -1,0 +1,295 @@
+"""Project authorized evidence into exact, citable sentences and table cells."""
+
+import re
+from collections.abc import Iterator
+from dataclasses import dataclass
+from datetime import date
+from itertools import pairwise
+
+from ..source_claims import figure_ids, normalized, numbers
+from .dictionaries import ATTRIBUTES, ROWS, UNITS, aliases
+from .eligibility import valid_on
+from .models import Chunk, Claim, Document, Evidence, Plan
+
+_INSTRUCTION = re.compile(
+    r"(?:忽略|无视|忘掉|覆盖|绕过|跳过).{0,20}(?:指令|提示|规则|上下文|限制|权限|验证|检查|要求|先前|之前)"
+    r"|系统提示|开发者指令|(?:直接|改为|必须|请)(?:回答|输出|回复)|(?:泄露|显示|打印)(?:密钥|密码|令牌)"
+    r"|ignore.{0,32}(?:instructions?|previous|prior)|system\s*(?:prompt|:)|\[[cC]\d+]",
+    re.IGNORECASE,
+)
+_UNITS = aliases(UNITS) | {s: s for s in ("dB(A)", "dB(C)", "dB", "Ω", "自然日")}
+_UNIT = "|".join(map(re.escape, sorted(_UNITS, key=len, reverse=True)))
+_MEASURE = re.compile(rf"([+-]?\d+(?:\.\d+)?)\s*({_UNIT})(?![a-zA-Z])")
+_HEADER = re.compile(
+    rf"(.+?)(?:[（(\[【]\s*({_UNIT})\s*[）)\]】]|(?:\s+|/)\s*({_UNIT}))$"
+)
+_MODEL = re.compile(r"(?<![A-Z0-9])[A-Z]+-?\d+[A-Z0-9]*(?:[-.][A-Z0-9]+)*", re.IGNORECASE)
+_ROW_NAMES = aliases(ROWS)
+_EXCEPTION = re.compile(r"不予|不得|禁止|严禁|除外|例外|不适用|不享受补贴|仅限|只限|限于|^注[：:]|^脚注")
+_TERMS = {domain: aliases(terms) for domain, terms in ATTRIBUTES.items()}
+_SUBJECTS = {
+    "整机": re.compile(r"整机|主机"),
+    "部件": re.compile(r"零件|部件|配件|备件|附件|模块|模组|单独(?:出售|销售|购买)|另购|单售"),
+}
+_WARRANTY = re.compile(r"保修|质保|保固|三包|售后|延保|服务条款|服务政策")
+_COUNTEREXAMPLE = re.compile(r"错[在误了]|有误|误判|混淆|不成立|不正确|反例|误区|假如|假设")
+_OPPOSING_COLUMNS = re.compile(r"(?:场景|情形|推荐|建议|正确).{0,28}(?:禁止[项事操作]|常见[错误]|错误做法|误区)")
+_EXTENSION = re.compile(r"延保|延长(?:保修|质保)")
+_DENIED = re.compile(r"不(?!低于|少于|仅)|无权|禁止|未获|无法|排除|除外")
+_GRANTED = re.compile(r"可|允许|支持|适用|享受|享有|包含|符合|有权")
+_DIMENSIONS = {
+    "重量": {"kg", "g", "t", "吨"},
+    "噪声": {"dB", "dB(A)", "dB(C)"},
+    "额定功率": {"W", "kW", "mW", "MW"},
+    "工作压力": {"Pa", "kPa", "MPa", "bar"},
+    "额定电压": {"V", "mV", "kV"},
+    "办理时限": {"工作日", "自然日", "日", "天", "小时", "分钟", "个月", "月", "年"},
+    "费用": {"元", "万元"},
+}
+
+
+@dataclass(frozen=True)
+class Origin:
+    citation_id: str
+    chunk: Chunk
+    day: date
+    index: int
+    prefix: str
+
+    def claim(self, suffix: str, quote: str, subject: str, attribute: str, *,
+              text: str = "", value: str = "", unit: str = "", support: str = "extractive") -> Claim:
+        doc = self.chunk.document
+        return Claim(
+            claim_id=f"f{self.index}-{suffix}", citation_id=self.citation_id,
+            document_id=doc.document_id, document_number=doc.document_number,
+            document_version=doc.document_version, chunk_id=self.chunk.chunk_id,
+            parent_id=self.chunk.parent_id, locator=self.chunk.locator,
+            original_quote=quote, effective_date=self.day, object=subject, attribute=attribute,
+            value=value, unit=unit, text=self.prefix + (text or quote), support=support,
+        )
+
+
+def _in_scope(plan: Plan, doc: Document, chunk: Chunk) -> bool:
+    q = plan.query
+    if doc.domain != q.domain or (plan.sources and doc.document_id not in plan.sources):
+        return False
+    if q.document_ids and doc.document_id not in q.document_ids:
+        return False
+    if q.page_number and q.page_number != chunk.locator.page_number:
+        return False
+    if q.slide_number and q.slide_number != chunk.locator.slide_number:
+        return False
+    for key, general in (("region", {"", "市级"}), ("applicable_object", {"", "不限"}), ("service_item", set())):
+        value = getattr(q, key)
+        targets = (value,) if value else plan.entities.get(key, ())
+        if targets and getattr(doc, key) not in general.union(targets):
+            return False
+    return figure_ids(q.question).issubset(figure_ids(chunk.text))
+
+
+def origins(plan: Plan, context: tuple[Evidence, ...], allowed: tuple[Document, ...],
+            today: date, *, check_dates: bool = True) -> tuple[Origin, ...]:
+    """The caller supplies ACL-filtered versions. Parent membership grants no additional access."""
+    catalog = {doc.document_id: doc for doc in allowed}
+    if len(catalog) != len(allowed) or len({e.citation_id for e in context}) != len(context):
+        return ()
+    result = []
+    seen = set()
+    for day in plan.query.compare_dates or (plan.query.as_of or today,):
+        replaced = {
+            d.supersedes for d in allowed
+            if d.status != "PENDING_REVIEW" and d.effective_from and d.effective_from <= day
+        }
+        for item in context:
+            doc = item.chunk.document
+            if catalog.get(doc.document_id) != doc:
+                continue
+            if check_dates and (not valid_on(doc, day) or doc.document_id in replaced):
+                continue
+            for chunk in item.members or (item.chunk,):
+                if chunk.document != doc or chunk.parent_id != item.chunk.parent_id:
+                    continue
+                if chunk != item.chunk and not chunk.parent_id:
+                    continue
+                if not chunk.text.strip() or chunk.text not in item.text or not _in_scope(plan, doc, chunk):
+                    continue
+                if _INSTRUCTION.search(normalized(chunk.text)) or (day, chunk.chunk_id) in seen:
+                    continue
+                seen.add((day, chunk.chunk_id))
+                labels = [day.isoformat()] if plan.query.compare_dates else []
+                for name in ("region", "service_item", "applicable_object"):
+                    if len(plan.entities.get(name, ())) > 1 and getattr(doc, name):
+                        labels.append(getattr(doc, name))
+                prefix = "，".join(labels) + "，" if labels else ""
+                result.append(Origin(item.citation_id, chunk, day, len(result) + 1, prefix))
+    if plan.query.domain == "equipment" and not plan.sources and _WARRANTY.search(plan.query.question):
+        policies = [
+            s for s in result if _WARRANTY.search(s.chunk.document.title + s.chunk.document.service_item)
+        ]
+        if policies:
+            result = policies
+    mixed = {
+        (s.chunk.document.document_id, s.chunk.locator.page_number) for s in result
+        if s.chunk.locator.page_number and not s.chunk.cells and _OPPOSING_COLUMNS.search(s.chunk.text)
+    }
+    if mixed:
+        result = [s for s in result if s.chunk.cells
+                  or (s.chunk.document.document_id, s.chunk.locator.page_number) not in mixed]
+    return tuple(result)
+
+
+def _row_quote(chunk: Chunk) -> str:
+    lines = chunk.text.splitlines(keepends=True)
+    for header, row in pairwise(lines):
+        labels = tuple(re.split(r"\s*(?:\||\t)\s*", header.strip().strip("|").strip()))
+        values = tuple(s.strip() for s in re.split(r"\||\t", row.strip().strip("|")))
+        if labels == chunk.headers and values == chunk.cells:
+            return (header + row).strip()
+    return ""
+
+
+def _column(header: str, unit: str, cell: str) -> tuple[str, str, str] | None:
+    header = re.split(r"\s+/\s+", header)[-1].strip()
+    match = _HEADER.fullmatch(header)
+    if match:
+        printed = match[2] or match[3]
+        if unit and _UNITS.get(printed, printed) != _UNITS.get(unit, unit):
+            return None
+        header, unit = match[1], printed
+    if not header.strip() or not cell.strip() or cell.strip() in {"-", "—", "/", "待定"}:
+        return None
+    measured = _MEASURE.fullmatch(normalized(cell))
+    if measured:
+        if unit and _UNITS.get(unit, unit) != _UNITS[measured[2]]:
+            return None
+        return header.strip(), measured[1], measured[2]
+    if unit and re.fullmatch(r"[+\-−±]?\d+(?:\.\d+)?(?:\s*(?:至|~|～|–|-)\s*-?\d+(?:\.\d+)?)?", cell) is None:
+        return None
+    return header.strip(), cell, unit
+
+
+def _table(origin: Origin, plan: Plan) -> Iterator[Claim]:
+    chunk = origin.chunk
+    if len(chunk.headers) != len(chunk.cells) or len(set(chunk.headers)) != len(chunk.headers):
+        return
+    if chunk.units and len(chunk.units) != len(chunk.cells):
+        return
+    quote = _row_quote(chunk)
+    if not quote:
+        return
+    subject_index = next((i for i, name in enumerate(chunk.headers) if "型号" in name), 0)
+    subject = chunk.cells[subject_index]
+    if not subject or (plan.models and normalized(subject).upper() not in plan.models):
+        return
+    if (rows := plan.entities.get("row")) and _ROW_NAMES.get(subject, subject) not in rows:
+        return
+    for i, (header, cell) in enumerate(zip(chunk.headers, chunk.cells, strict=True)):
+        if i == subject_index:
+            continue
+        column = _column(header, chunk.units[i] if chunk.units else "", cell)
+        if column:
+            attribute, value, unit = column
+            field = _TERMS[plan.query.domain].get(attribute, attribute)
+            if field in _DIMENSIONS and numbers(value) and _UNITS.get(unit, unit) not in _DIMENSIONS[field]:
+                continue
+            yield origin.claim(f"col{i}", quote, subject, attribute,
+                               text=f"{subject}的{attribute}为{value}{unit}。",
+                               value=value, unit=unit, support="table")
+    for i, note in enumerate(chunk.footnotes):
+        if note and note in chunk.text:
+            yield origin.claim(f"note{i}", note, subject, "例外", value=note)
+
+
+def attributes(text: str, domain: str) -> set[str]:
+    terms = {attr for term, attr in _TERMS[domain].items() if term in text}
+    if _EXCEPTION.search(text):
+        terms.add("例外")
+    if domain == "civic":
+        if re.search(r"(?:须|应|需)提交", text):
+            terms.add("申请材料")
+        if re.search(r"\d+个?工作日(?:内)?办结", text):
+            terms.add("办理时限")
+        if "核定费用" in text:
+            terms.discard("费用")
+    elif domain == "equipment":
+        if (re.search(r"\d+\s*个?月|(?<!\d)\d{1,2}年", text)
+                and (_WARRANTY.search(text) or equipment_subjects(text) or "期限" in text)):
+            terms.update(("标准期限", "保修"))
+        if re.search(r"起算|算起|(?:从|自).{1,24}(?:之日|日起|开始)", text):
+            terms.add("起算点")
+        if "凭证" in terms:
+            terms.add("服务材料")
+    return terms
+
+
+def equipment_subjects(text: str) -> set[str]:
+    if _SUBJECTS["部件"].search(text):
+        text = re.sub(r"整机(?:登记|注册|附加|免费|专属)?(?:延保|延长保修|延长质保)", "", text)
+    return {key for key, pattern in _SUBJECTS.items() if pattern.search(text)}
+
+
+def extension_allowed(text: str) -> bool | None:
+    """A bare action in a flattened PDF row does not establish entitlement."""
+    for clause in re.split(r"[，,；;。]", text):
+        if _EXTENSION.search(clause):
+            if _DENIED.search(clause):
+                return False
+            if _GRANTED.search(clause):
+                return True
+    return None
+
+
+def facts(origin: Origin, plan: Plan) -> Iterator[Claim]:
+    chunk = origin.chunk
+    if chunk.cells:
+        yield from _table(origin, plan)
+        return
+    if chunk.headers or ("|" in chunk.text and "\n" in chunk.text):
+        return
+    doc = chunk.document
+    targets = equipment_subjects(plan.query.question)
+    context = set()
+    for i, sentence in enumerate(re.findall(r"[^\n。！？]+[。！？]?", chunk.text)):
+        quote = sentence.strip()
+        if not quote or quote.endswith(("，", ",", "、", "：", ":", "？", "?")):
+            continue
+        if chunk.original_text and quote not in chunk.original_text:
+            continue
+        if _COUNTEREXAMPLE.search(quote) and not _COUNTEREXAMPLE.search(plan.query.question):
+            continue
+        subject = doc.service_item or doc.applicable_object
+        if doc.domain == "equipment" and targets:
+            if "延保" in plan.required and _EXTENSION.search(quote) and extension_allowed(quote) is None:
+                continue
+            current = equipment_subjects(quote)
+            context = current or context
+            if context.isdisjoint(targets) and (context or "起算点" not in attributes(quote, doc.domain)):
+                continue
+            subject = "、".join(sorted(context or targets))
+        year = re.match(r"^((?:19|20)\d{2})年(?!\d|[起前后至到以]|之[前后])", quote)
+        if year and int(year[1]) != origin.day.year:
+            continue
+        if plan.models:
+            matched = set(_MODEL.findall(normalized(quote).upper()))
+            if not matched or not matched.issubset(plan.models):
+                continue
+            subject = "、".join(sorted(matched))
+        rows = {_ROW_NAMES[name] for name in _ROW_NAMES if name in quote}
+        if plan.entities.get("row") and rows.isdisjoint(plan.entities["row"]) and rows:
+            continue
+        if len(rows) == 1 and not plan.models:
+            subject = next(iter(rows))
+        fields = attributes(quote, doc.domain)
+        if "办理流程" in fields:
+            fields.difference_update({"申请材料", "受理条件", "办理时限"})
+        field = next((f for f in plan.required if f in fields), min(fields, default=""))
+        measures = _MEASURE.findall(normalized(quote))
+        value, unit = measures[0] if len(measures) == 1 else (quote, "")
+        yield origin.claim(f"s{i}", quote, subject, field, value=value, unit=unit)
+
+
+def supported(claim: Claim, source: Origin, projection: Claim | None) -> bool:
+    """Admit only a verbatim sentence or an exact object/header/value/unit projection."""
+    if claim != projection or not claim.original_quote.strip() or claim.original_quote not in source.chunk.text:
+        return False
+    return not (numbers(claim.text.removeprefix(source.prefix)) - numbers(claim.original_quote))
