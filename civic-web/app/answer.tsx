@@ -40,6 +40,17 @@ function Debug({ result, session, inspect, asOf }: Pick<Props, 'result' | 'sessi
       {open ? '收起追踪记录' : '查看追踪记录'}</button>}
     {session && open && <Trace session={session} id={result.trace_id} />}
     <h3>候选片段 · {result.candidates.length}</h3>
+    {result.cache_status === 'hit' && <>
+      <p>缓存命中，已重新核验引用。本次未重新检索，可按适用日期查看原文。</p>
+      {result.citations.map((source, index) => {
+        const selection = citationSelection(result, index, asOf)
+        return selection && <button key={index} className="candidate"
+          onClick={() => inspect(selection)}>
+          <span>[{source.citation_id}] {source.title} · {position(source.locator)} · {selection.asOf}</span>
+          <small>已核验引文 · {source.document_version}</small>
+        </button>
+      })}
+    </>}
     {result.candidates.flatMap((hit, i) => candidateDates(result, hit, asOf).map(day =>
       <button key={hit.chunk_id + day} className="candidate" onClick={() => inspect({ target: hit, asOf: day })}>
       <span>{i + 1}. {hit.title} · {position(hit.locator)} · {day}</span>

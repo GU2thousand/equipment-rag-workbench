@@ -341,6 +341,36 @@ test('a comparison opens both citations at their own effective dates', async ({ 
   }
 })
 
+test('repeating a comparison keeps dated evidence without inventing cached rankings', async ({ page }) => {
+  await page.goto('/')
+  await field(page, '咨询问题').fill('比较2024年和2026年' + question)
+  const first = await submit(page, 'answered')
+  const again = await submit(page, 'answered')
+  expect(again.request_id).not.toBe(first.request_id)
+  expect(again.citations).toEqual(first.citations)
+  expect(again.cache_status).toBe(first.cache_status === 'disabled' ? 'disabled' : 'hit')
+  const debug = page.locator('details.debug')
+  await debug.getByText('检索调试', { exact: true }).click()
+  if (again.cache_status === 'hit') {
+    expect(again.candidates).toEqual([])
+    await expect(debug).toContainText('缓存命中，已重新核验引用')
+    await expect(debug).not.toContainText('融合分')
+  } else {
+    expect(again.candidates.length).toBeGreaterThan(0)
+    await expect(debug).toContainText('融合分')
+  }
+  for (const [day, version] of [['2024-01-01', 'v1'], ['2026-01-01', 'v2']]) {
+    const row = debug.getByRole('button').filter({ hasText: policy }).filter({ hasText: day }).first()
+    await expect(row).toBeVisible()
+    await row.click()
+    await expect(reader(page)).toContainText(version + ' · 有效')
+    await expect(reader(page).getByText(day, { exact: true })).toBeVisible()
+    await expect(reader(page).locator('[data-selected=true]')).toBeInViewport()
+    await button(reader(page), '关闭').click()
+  }
+  await checkWidth(page)
+})
+
 test('missing region prompts clarification and the supplied region resolves it', async ({ page }) => {
   await page.goto('/')
   await field(page, '咨询问题').fill('社会组织首次申请社区书屋资助需要哪些材料？')
