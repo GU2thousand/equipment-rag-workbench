@@ -1,5 +1,7 @@
 import gzip
 import json
+import subprocess
+import sys
 from datetime import date
 from hashlib import sha256
 from pathlib import Path
@@ -73,6 +75,36 @@ def provider_source(tmp_path, monkeypatch):
                 (target / module.name).touch()
     monkeypatch.setattr(civic_eval, "__file__", str(tmp_path / "evaluation/civic_eval.py"))
     return tmp_path / "backend/rag_app/core/provider.py"
+
+
+@pytest.mark.parametrize("module", [
+    "rag_app/core/procedures.py", "rag_app/core/equipment.py", "rag_app/core/__init__.py", "rag_app/__init__.py",
+    "rag_app/embedding.py", "rag_app/rerank.py", "rag_app/vectorstore.py",
+])
+def test_transitive_import_changes_invalidate_the_lock(provider_source, module):
+    provider_source.touch()
+    path = provider_source.parents[2] / module
+    assert path.is_file()
+    before = civic_eval._protocol()
+    path.write_bytes(b"revision = 2\n")
+    after = civic_eval._protocol()
+    assert before["code_sha256"] != after["code_sha256"]
+    assert after["sources"]["backend/" + module] == sha256(path.read_bytes()).hexdigest()
+
+
+def test_protocol_covers_the_modules_loaded_by_the_offline_entry_point():
+    check = """
+import sys
+from pathlib import Path
+from evaluation import civic_eval
+
+root = Path(civic_eval.__file__).resolve().parents[1]
+files = {Path(module.__file__).resolve().relative_to(root).as_posix()
+         for name, module in sys.modules.copy().items()
+         if name.split('.')[0] in {'rag_app', 'evaluation'} and getattr(module, '__file__', None)}
+assert files.issubset(civic_eval._protocol()['sources']), sorted(files - civic_eval._protocol()['sources'].keys())
+"""
+    subprocess.run([sys.executable, "-c", check], check=True)
 
 
 def test_protocol_requires_provider_source(provider_source):

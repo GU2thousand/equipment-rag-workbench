@@ -59,11 +59,11 @@ def _ms(start: int) -> float:
 def _protocol() -> dict:
     root = Path(__file__).resolve().parents[1]
     modules = {
-        "evaluation": "civic_eval civic_stages civic_scoring civic_cases corpus_questions",
-        "backend/rag_app": "hybrid indexing ledger source_claims source_audit",
+        "evaluation": "__init__ civic_eval civic_stages civic_scoring civic_cases corpus_questions",
+        "backend/rag_app": "__init__ embedding hybrid indexing ledger rerank source_claims source_audit vectorstore",
         "backend/rag_app/core": (
-            "answer calculations chunking claims corpus corpus_formats corpus_programs dictionaries "
-            "eligibility models office parsing pipeline provider query retrieval selection tables vectors"
+            "__init__ answer calculations chunking claims corpus corpus_formats corpus_programs dictionaries "
+            "eligibility equipment models office parsing pipeline procedures provider query retrieval selection tables vectors"
         ),
     }
     sources = {}
@@ -71,7 +71,10 @@ def _protocol() -> dict:
         for name in names.split():
             path = f"{folder}/{name}.py"
             sources[path] = _file_sha(root / path)
-    packages = ("numpy", "pydantic", "pdfplumber", "openpyxl", "reportlab", "lxml", "python-docx", "python-pptx")
+    packages = (
+        "numpy", "pydantic", "pdfplumber", "openpyxl", "reportlab", "lxml", "python-docx", "python-pptx",
+        "httpx", "pymilvus", "pdfminer.six", "pypdfium2", "Pillow", "pydantic-core",
+    )
     policy = {
         "day": DAY.isoformat(), "actor": "anonymous", "domain": "civic", "attempts": 1,
         "generator": "extractive-v1", "embedding": LocalEmbedder.model, "dimension": LocalEmbedder.dimension,
