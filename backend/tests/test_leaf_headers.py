@@ -141,3 +141,32 @@ def test_reject_generated_or_partial_labels_even_if_the_requested_column_matches
             result.plan, context, (parsed.document,), Options(), today=TODAY
         )
         assert rejected.status == "refused" and not rejected.claims
+
+
+@pytest.mark.parametrize(("outer", "strategy"), [
+    ("型号信息", "title"), ("产品型号明细", "row"), ("分货标签", "title")
+])
+def test_model_column_uses_the_printed_label_below_a_merged_group(outer, strategy):
+    book = Workbook()
+    sheet = book.active
+    sheet.append([outer, None, "供电", None])
+    sheet.merge_cells("A1:B1")
+    sheet.merge_cells("C1:D1")
+    sheet.append(["架位", "型号", "额定电压（V）", "批次"])
+    sheet.append(["北", "LZ41", 18, "甲"])
+    sheet.append(["南", "LZ41-S", 28, "乙"])
+    sheet.append(["LZ41-S", "LZ41-T", 48, "丙"])
+    stream = BytesIO()
+    book.save(stream)
+    raw = stream.getvalue()
+    doc = Document(
+        document_id="rack", document_family_id="rack", document_number="rack",
+        document_version="1", source_hash=sha256(raw).hexdigest(),
+        domain="equipment", title="灯具档案", filename="rack.xlsx",
+    )
+    result = ask(parse_document(doc, raw), strategy)
+    assert result.answer.verified
+    term, = result.answer.claims
+    assert (term.object, term.value, term.unit, term.locator.row) == ("LZ41-S", "28", "V", 4)
+    assert term.original_quote.splitlines()[0] == "架位 | 型号 | 额定电压（V） | 批次"
+    assert not any("48" in item.text for item in result.retrieval.context)

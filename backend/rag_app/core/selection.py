@@ -7,6 +7,7 @@ from itertools import pairwise
 from typing import NamedTuple
 from unicodedata import normalize
 
+from .chunking import row_labels
 from .dictionaries import EQUIPMENT_ACTIONS, EQUIPMENT_WARNINGS, ROWS, aliases
 from .models import Chunk, Document, Evidence, Hit, Options, Plan, Query
 from .procedures import missing_records, prohibits_running_for_records
@@ -42,7 +43,7 @@ def in_scope(chunk: Chunk, query: Query) -> bool:
 
 
 def _model_column(chunk: Chunk) -> str | None:
-    for header, cell in zip(chunk.headers, chunk.cells, strict=False):
+    for header, cell in zip(row_labels(chunk), chunk.cells, strict=False):
         if "型号" in header:
             return normalize("NFKC", cell).strip().casefold()
     return None
