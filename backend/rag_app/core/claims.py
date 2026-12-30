@@ -1,7 +1,7 @@
 """Project authorized evidence into exact, citable sentences and table cells."""
 
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import date
 from itertools import pairwise
@@ -316,21 +316,22 @@ def _same_device(first: str, step: str) -> bool:
     )
 
 
-def _sentences(text: str, follow: re.Pattern[str] | None) -> Iterator[str]:
-    start = end = 0
+def _sentences(text: str, continues: Callable[[str, str], bool] | None) -> Iterator[str]:
+    first = None
+    end = 0
     for sentence in _SENTENCE.finditer(text):
-        if (follow and end and sentence.start() == end and text[end - 1] in "。！"
-                and follow.match(sentence[0].lstrip(" \t　")) and _same_device(text[start:end], sentence[0])):
+        if (continues and first and sentence.start() == end and text[end - 1] in "。！"
+                and continues(first[0], sentence[0].lstrip(" \t　")) and _same_device(first[0], sentence[0])):
             end = sentence.end()
             continue
-        if end:
-            yield text[start:end]
-        start, end = sentence.span()
-    if end:
-        yield text[start:end]
+        if first:
+            yield text[first.start():end]
+        first, end = sentence, sentence.end()
+    if first:
+        yield text[first.start():end]
 
 
-def facts(origin: Origin, plan: Plan, *, follow: re.Pattern[str] | None = None) -> Iterator[Claim]:
+def facts(origin: Origin, plan: Plan, *, continues: Callable[[str, str], bool] | None = None) -> Iterator[Claim]:
     chunk = origin.chunk
     if chunk.cells:
         yield from _table(origin, plan)
@@ -344,7 +345,7 @@ def facts(origin: Origin, plan: Plan, *, follow: re.Pattern[str] | None = None) 
         return
     targets = equipment_subjects(plan.query.question)
     context = set()
-    for i, sentence in enumerate(_sentences(chunk.text, follow)):
+    for i, sentence in enumerate(_sentences(chunk.text, continues)):
         quote = sentence.strip()
         if not quote or quote.endswith(("，", ",", "、", "：", ":", "？", "?")):
             continue

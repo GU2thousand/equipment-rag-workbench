@@ -185,14 +185,18 @@ def _prefer_rules(claims: list[Claim], plan: Plan) -> list[Claim]:
 
 
 def _select(plan: Plan, sources: tuple[Origin, ...]) -> tuple[Claim, ...]:
+    def continues(first: str, step: str) -> bool:
+        return _priority(first) and bool(_FOLLOW.match(step))
+
     required = set(plan.required)
     rows = plan.entities.get("row", ())
     safety = _safety(plan)
     calculation = "calculation" in plan.intents
     if calculation:
         required.add("办理时限" if "deadline" in plan.intents else "补贴")
-    follow = _FOLLOW if safety else None
-    candidates = [claim for source in sources for claim in facts(source, plan, follow=follow)]
+    candidates = [
+        claim for source in sources for claim in facts(source, plan, continues=continues if safety else None)
+    ]
     specific_exception = (
         plan.query.domain == "civic" and required == {"例外"}
         and re.search(r"能否|可否|是否|能不能|可以吗|受理吗|申请吗", plan.query.question)
@@ -269,6 +273,8 @@ def _select(plan: Plan, sources: tuple[Origin, ...]) -> tuple[Claim, ...]:
 
 def _procedure_complete(plan: Plan, claims: tuple[Claim, ...]) -> bool:
     if not claims or not _priority(claims[0].text):
+        return False
+    if any(c.chunk_id == claims[0].chunk_id and _FOLLOW.match(c.original_quote) for c in claims[1:]):
         return False
     text = "\n".join(c.text for c in claims)
     if _NEGATED_STOP.search(text):
