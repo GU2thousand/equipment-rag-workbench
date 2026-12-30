@@ -10,6 +10,7 @@ from datetime import date, timedelta
 from ..indexing import explicit_source
 from .dictionaries import (
     ATTRIBUTES,
+    CIVIC_COMPLETION,
     CIVIC_REWRITES,
     EQUIPMENT_ACTIONS,
     EQUIPMENT_WARNINGS,
@@ -79,6 +80,8 @@ def tokenize(text: str, domain: Domain) -> tuple[str, ...]:
             tokens.append(previous + term[0])
         previous = term[-1] if term[-1] >= "\u3400" else ""
         end = match.end()
+    if domain == "civic" and "办理时限" not in tokens and CIVIC_COMPLETION.search(text):
+        tokens.append("办理时限")
     return tuple(tokens)
 
 

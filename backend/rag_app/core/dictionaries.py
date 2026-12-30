@@ -1,5 +1,9 @@
 """Canonical terms for retrieval. Catalog metadata adds local names at query time."""
 
+import re
+
+CIVIC_COMPLETION = re.compile(r"\d+个?工作日(?:内)?办结")
+
 CIVIC = {
     "受理条件": ("申请条件", "办理条件", "什么条件", "有啥条件", "门槛", "资格要求", "条件",
                 "够多久", "满多久", "多久才能申请", "多久才符合", "什么要求", "有啥要求", "要求什么"),
