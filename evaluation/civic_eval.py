@@ -105,12 +105,12 @@ def _prediction(result: Result) -> dict:
     }
 
 
-def _invoke(workbench: Workbench, question: str) -> tuple[Result | None, dict]:
-    query = Query(question=question)
+def _invoke(workbench: Workbench, question: object) -> tuple[Result | None, dict]:
+    text = question if isinstance(question, str) else None
     error = category = None
     start = perf_counter_ns()
     try:
-        result = workbench.ask(query)
+        result = workbench.ask(Query(question=text))
     except Exception as exc:
         error = type(exc).__name__
         category = "io" if isinstance(exc, OSError) else "unexpected"
@@ -118,10 +118,10 @@ def _invoke(workbench: Workbench, question: str) -> tuple[Result | None, dict]:
     elapsed = _ms(start)
     context_chars = sum(len(item.text) for item in result.retrieval.context) if result else None
     return result, {
-        "question": question, "elapsed_ms": elapsed, "ttft_ms": None,
+        "question": text, "elapsed_ms": elapsed, "ttft_ms": None,
         "exception": error, "exception_category": category,
         "usage": {
-            "question_chars": len(question), "input_chars": context_chars,
+            "question_chars": len(text) if text is not None else None, "input_chars": context_chars,
             "output_chars": len(result.answer.answer) if result else None,
             "token_usage": None, "cost_usd": 0,
         },
@@ -173,7 +173,7 @@ def run_stage(path: Path, options: Options, parsed: tuple[Parsed, ...], cases: l
     rows = []
     with gzip.GzipFile(filename=path, mode="xb", mtime=0) as output:
         for number, case in enumerate(cases, 1):
-            result, record = _invoke(engine, case["question"])
+            result, record = _invoke(engine, case.get("question"))
             returned = set()
             if result:
                 returned.update(h.chunk.document.document_id for h in result.retrieval.candidates)

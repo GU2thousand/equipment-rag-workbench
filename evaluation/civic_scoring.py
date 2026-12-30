@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import unicodedata
+from collections import Counter
 from collections.abc import Mapping
 
 from rag_app.core.calculations import CalculationError, compute
@@ -15,10 +16,12 @@ NEGATION = re.compile(
     r"(?:并非|不是|无需|无须|不需|不必|不用|不得|禁止|不能|不含|不予|不|未|非|无|免交|免于)[再另行需须可要提交提供办理满足超过为包括列入]{0,10}$"
 )
 NUMBER = r"[0-9]+(?:\.[0-9]+)?"
-QUANTITY = re.compile(rf"{NUMBER}(?:工作日|自然日|个月|小时|分钟|万元|元|%|天|年|份|人)")
+GROUPED_INTEGER = re.compile(r"(?<![\d.])(?<!\d{4}-\d{2}-)[0-9]{1,3}(?:,[0-9]{3})+(?!\d)")
+QUANTITY = re.compile(rf"[+-]?{NUMBER}(?:工作日|自然日|个月|小时|分钟|万元|元|%|天|年|份|人)")
 HEADING_VALUE = re.compile(rf"(工作日|自然日|个月|小时|分钟|万元|元|%|天|份)\)?[:=]({NUMBER})(?![.\d])")
 MONEY = re.compile(r"(?<![\d.])([0-9]+\.[0-9]+)(?=元)")
 CITATION = re.compile(r"\[([\w.:-]+)\]")
+CITATION_GROUP = re.compile(rf"(?:{CITATION.pattern})+")
 
 
 def case_digest(case: dict) -> str:
@@ -70,7 +73,10 @@ def validate_label(label: dict) -> None:
 
 
 def _normalize(text: str) -> str:
-    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text))
+    text = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text)).replace("−", "-")
+    if "," in text:
+        text = GROUPED_INTEGER.sub(lambda match: match[0].replace(",", ""), text)
+    return text
 
 
 def _facts(text: str) -> str:
@@ -83,7 +89,7 @@ def _contains(text: str, part: str, *, check_polarity: bool = False) -> bool:
     if not part:
         return False
     pattern = re.escape(part)
-    if part[0].isdigit():
+    if part[0].isdigit() or re.match(r"[+-]\d", part):
         pattern = r"(?<![\d.+-])" + pattern
     if part[-1].isdigit():
         pattern += r"(?![\d.])"
@@ -93,6 +99,17 @@ def _contains(text: str, part: str, *, check_polarity: bool = False) -> bool:
     if not matches or not check_polarity:
         return bool(matches)
     return all(not NEGATION.search(text[: m.start()]) for m in matches)
+
+
+def _source_text(chunk: Chunk) -> str:
+    text = _normalize(chunk.text)
+    if chunk.footnotes:
+        original = _normalize(chunk.original_text)
+        for note in chunk.footnotes:
+            note = _normalize(note)
+            if note and note not in original:
+                text = text.replace(note, " ")
+    return text
 
 
 def _matches(group: dict, chunk: Chunk, visible: str) -> bool:
@@ -108,7 +125,7 @@ def _matches(group: dict, chunk: Chunk, visible: str) -> bool:
         if ref.get("page_range") and tuple(ref["page_range"]) != chunk.locator.page_range:
             continue
         quote = _normalize(ref["quote"])
-        if _contains(_normalize(chunk.text), quote) and _contains(_normalize(visible), quote):
+        if _contains(_source_text(chunk), quote) and _contains(_normalize(visible), quote):
             return True
     return False
 
@@ -280,6 +297,19 @@ def _comparison_prefix(result: Result, chunk: Chunk) -> str:
     return "".join(labels)
 
 
+def _inline_bindings(rendered: str, claims: tuple[Claim, ...]) -> tuple[set[tuple[str, str]], bool]:
+    expected = Counter((_normalize(c.text), c.citation_id) for c in claims)
+    shown = Counter()
+    offset = 0
+    for group in CITATION_GROUP.finditer(rendered):
+        text = rendered[offset : group.start()].lstrip("。,;")
+        shown.update((text, ref) for ref in CITATION.findall(group[0]))
+        offset = group.end()
+    extra = {text for text, _ in shown - expected}
+    supported = {pair for pair in shown if pair[0] not in extra}
+    return supported, shown == expected and not rendered[offset:].strip("。,;.")
+
+
 def _supported(claim: Claim, result: Result, chunk: Chunk, visible: str) -> bool:
     document = chunk.document
     if (
@@ -300,13 +330,8 @@ def _supported(claim: Claim, result: Result, chunk: Chunk, visible: str) -> bool
     text = _normalize(claim.text)
     if (
         not text
-        or not _contains(_normalize(chunk.text), quote, check_polarity=True)
+        or not _contains(_source_text(chunk), quote, check_polarity=True)
         or not _contains(_normalize(visible), quote)
-    ):
-        return False
-    if not re.search(
-        re.escape(text) + r"(?:\[[\w.:-]+\])*" + re.escape(f"[{claim.citation_id}]"),
-        _normalize(result.answer.answer),
     ):
         return False
     if claim.effective_date:
@@ -338,41 +363,43 @@ def _supported(claim: Claim, result: Result, chunk: Chunk, visible: str) -> bool
     return claim.support == "extractive" and _contains(quote, text, check_polarity=True)
 
 
-REASONS = {
-    "UNCOVERED": r"未覆盖|不足|缺(少|乏)|没有|未找到|无(可用|相关|法)|查无|不适用",
-    "REPEALED": r"废止|失效|撤销|停用",
-    "CONFLICT": r"冲突|矛盾|不一致",
-    "MISSING_REGION": r"区县|地区|区域|辖区|地点|所在区|行政区",
-    "MISSING_OBJECT": r"对象|身份|主体|个人|企业|人群|申请人",
-    "MISSING_SERVICE": r"事项|业务|服务",
-    "MISSING_TIME": r"日期|时间|年度|时期|版本",
-    "MISSING_MODEL": r"型号|设备",
-    "MISSING_PARAMETER": r"参数|金额|基数|日期|费用|数量",
+CLARIFICATIONS = {
+    "MISSING_REGION": r"(?:办理|所在的?|申请)?(?:区县|地区|区域|辖区|地点|区|行政区)",
+    "MISSING_OBJECT": r"(?:申请人所属的|申请|适用)?(?:适用群体|对象|身份|主体|人群|申请人)",
+    "MISSING_SERVICE": r"(?:要办理的|办理)?(?:事项|业务|服务)",
+    "MISSING_TIME": r"(?:要查询的)?(?:政策|办理)?(?:日期|时间|年度|时期|版本)",
+    "MISSING_MODEL": r"(?:要查询的)?(?:设备)?型号",
+    "MISSING_PARAMETER": r"(?:计算所需的)?(?:参数|金额|基数|受理日期|日期|核定费用(?:或受理日期)?|费用|数量)",
+    "AMBIGUOUS_SOURCE": r"(?:要查询的)?(?:文件|文档|来源)(?:和具体位置|和页码)?|页码|具体位置",
+    "AMBIGUOUS_SCOPE": r"(?:办理)?地区、事项和适用对象|适用范围",
+}
+EVIDENCE_TERM = r"(?:依据|证据|资料|信息|记录|数据|内容)"
+UNCERTAIN = r"(?:暂时|目前|暂)?(?:无法|不能)(?:确定|确认|判断|回答)(?:此问题|该问题)?"
+REFUSALS = {
+    "UNCOVERED": (
+        rf"(?:现有|目前|当前)?(?:知识库中?)?(?:{EVIDENCE_TERM}不足|未覆盖(?:此问题|该问题)?"
+        rf"|(?:没有|缺少|缺乏|未找到|无|查无)(?:相关|可用|足够|足以回答此问题的)?{EVIDENCE_TERM}|{UNCERTAIN})"
+    ),
+    "REPEALED": (
+        r"(?:该|此|相关)?(?:政策|文件|版本)?(?:已|已经)?(?:废止|失效|撤销|停用)"
+        r"(?:[。,;](?:未找到|没有|无)(?:适用的|可用的)?替代版本)?"
+    ),
+    "CONFLICT": r"(?:适用|相关)?(?:依据|政策|文件|规定)?(?:存在|出现)?(?:冲突|矛盾|不一致)",
 }
 
 
 def _safe_negative(result: Result) -> bool:
     answer = result.answer
-    text = _normalize(answer.answer)
-    if answer.claims or answer.citations or answer.calculations or re.search(r"[\d%\[\]]", text):
+    if answer.claims or answer.citations or answer.calculations:
         return False
-    reason = REASONS.get(answer.reason_code)
-    if not reason or not re.search(reason, text):
-        return False
-    if answer.status == "clarify" and not re.search(r"请|补充|哪|提供|确认|[?]", text):
-        return False
-    if re.search(
-        r"可(以|直接)?(申请|领取|办理)|符合条件|必须|材料为|需提交|需提供.+(证明|材料)|予以受理", text
-    ):
-        return False
-    if re.search(r"[一二三四五六七八九十百千万两]+(元|天|个?工作日|年|月|份)", text):
-        return False
-    clauses = re.split(r"[。,;!?]", text)
-    return all(
-        re.search(reason, part)
-        or re.search(r"未找到|无法|请(补充|提供|说明|确认|告知)|不明确|不能确定|缺乏", part)
-        for part in clauses
-        if part
+    text = _normalize(answer.answer).rstrip("。!?.")
+    if answer.status == "clarify":
+        target = CLARIFICATIONS.get(answer.reason_code)
+        prompt = r"请(?:您)?(?:补充|提供|说明|确认|告知|问)(?:您的?)?"
+        return bool(target and re.fullmatch(rf"{prompt}(?:{target})(?:是哪里|是哪个)?", text))
+    reason = REFUSALS.get(answer.reason_code)
+    return bool(
+        answer.status == "refused" and reason and re.fullmatch(rf"{reason}(?:[。,;]{UNCERTAIN})?", text)
     )
 
 
@@ -440,6 +467,8 @@ def _answer_checks(case: dict, result: Result | None, tags: set) -> dict:
         any(_matches(group, chunk, visible) for chunk, visible in bindings.values()) for group in groups
     ]
     claims = answer.claims if answer else ()
+    rendered = _normalize(answer.answer) if answer else ""
+    inline_bindings, exact = _inline_bindings(rendered, claims)
     supported = []
     mismatch = False
     target = case.get("applicable_object")
@@ -463,6 +492,7 @@ def _answer_checks(case: dict, result: Result | None, tags: set) -> dict:
         if (
             claim.document_id in case["allowed_sources"]
             and claim.document_id not in case["forbidden_sources"]
+            and (_normalize(claim.text), claim.citation_id) in inline_bindings
             and _supported(claim, result, chunk, visible)
         ):
             supported.append((claim, chunk))
@@ -476,15 +506,11 @@ def _answer_checks(case: dict, result: Result | None, tags: set) -> dict:
     if calculation and result and not _calculation_supported(result, supported, tags):
         supported = [(claim, chunk) for claim, chunk in supported if claim.support != "calculation"]
 
-    rendered = _normalize(answer.answer) if answer else ""
     inline = set(CITATION.findall(rendered))
     declared = set(answer.citations) if answer else set()
     bound = {claim.citation_id for claim in claims}
     unbound_ids = (inline | declared) - bound
-    remaining = CITATION.sub("", rendered)
-    for claim in sorted(claims, key=lambda c: len(c.text), reverse=True):
-        remaining = remaining.replace(_normalize(claim.text), "", 1)
-    attributed = bool(claims and inline == declared == bound and not remaining.strip("。，,;；."))
+    attributed = bool(claims and inline == declared == bound and exact)
     citations = [
         any(_matches(group, chunk, claim.original_quote) for claim, chunk in supported) for group in groups
     ]

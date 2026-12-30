@@ -3,6 +3,7 @@
 import argparse
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -187,6 +188,22 @@ def _approved(data: dict) -> dict:
     return summary.model_dump()
 
 
+def _matches_metrics(raw: dict, entries: tuple[_Row, ...]) -> bool:
+    attempts = raw.get("attempts", len(entries))
+    if not isinstance(attempts, int) or attempts != len(entries):
+        return False
+    latencies = sorted(row.metrics.latency_ms for row in entries)
+    if raw["timing"]["p95_ms"] != latencies[math.ceil(attempts * 0.95) - 1]:
+        return False
+    scores = [row.metrics.mrr5 for row in entries if row.metrics.mrr5 is not None]
+    reported = raw["retrieval"]["final"]["mrr@5"]["value"]
+    if not scores:
+        return reported is None
+    return reported is not None and math.isclose(
+        reported, sum(scores) / len(scores), rel_tol=1e-12
+    )
+
+
 def _publish(directory: Path, root: Path, store: PostgresStore | None) -> None:
     manifest = _Manifest.model_validate(_read_json(directory / "manifest.json"))
     split = manifest.split
@@ -213,6 +230,7 @@ def _publish(directory: Path, root: Path, store: PostgresStore | None) -> None:
             or any(
                 counts[key] != raw[key] for key in ("pass", "fail", "pending", "error")
             )
+            or not _matches_metrics(raw, entries)
         ):
             raise DemoError("Evaluation rows disagree with the experiment summary.")
         results[stage] = tuple(row.model_dump() for row in entries)
