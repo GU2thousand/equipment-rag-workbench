@@ -162,7 +162,6 @@ class _BM25:
                 self.postings[term][chunk.chunk_id] = count
 
     def search(self, terms: set[str], ids: tuple[str, ...], top_k: int) -> Scores:
-        # Document frequency and average length must reflect this access scope too.
         allowed = set(ids)
         avg = sum(self.lengths[key] for key in ids) / len(ids) or 1
         scores = defaultdict(float)

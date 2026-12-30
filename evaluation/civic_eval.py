@@ -111,7 +111,7 @@ def _invoke(workbench: Workbench, question: str) -> tuple[Result | None, dict]:
     start = perf_counter_ns()
     try:
         result = workbench.ask(query)
-    except Exception as exc:  # noqa: BLE001 - count every failed ask and continue the registered batch.
+    except Exception as exc:
         error = type(exc).__name__
         result = None
     elapsed = _ms(start)

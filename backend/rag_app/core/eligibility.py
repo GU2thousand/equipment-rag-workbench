@@ -216,7 +216,6 @@ def _preferred(
 def _snapshot(
     catalog: dict[str, Document], document_ids: tuple[str, ...], day: date
 ) -> tuple[tuple[Document, ...], tuple[Document, ...]]:
-    # Resolve successors before filtering IDs so a pinned ID cannot revive an old version.
     predecessors = {
         d.document_id: d.supersedes
         for d in catalog.values()
@@ -227,7 +226,6 @@ def _snapshot(
         and _same_chain(catalog[d.supersedes], d)
     }
     replaced = set(predecessors.values())
-    # An ID pin limits evidence, but a live successor still rules out repeal.
     covered = set()
     if document_ids:
         for latest in predecessors.keys() - replaced:

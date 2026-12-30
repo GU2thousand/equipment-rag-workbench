@@ -175,7 +175,6 @@ def _catalog(documents: tuple[Document, ...]) -> tuple[_Sources, _Scopes]:
 
 
 def _sources(text: str, catalog: _Sources, entities: _Entities) -> tuple[tuple[str, ...], str]:
-    # Match full filenames before their embedded codes, and mask publication years.
     folded = text.casefold()
     known = sorted((key for key in catalog if key in folded), key=len, reverse=True)
     filenames = [key for key in known if _FILE.fullmatch(key)]
