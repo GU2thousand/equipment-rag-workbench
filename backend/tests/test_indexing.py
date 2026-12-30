@@ -1,4 +1,12 @@
+from unittest.mock import Mock
+
+import pytest
+from fastapi.testclient import TestClient
+
+from rag_app.embedding import Embedder, EmbeddingError
 from rag_app.indexing import chunk_blocks
+from rag_app.main import create_app
+from rag_app.vectorstore import VectorStore, VectorStoreError
 
 
 def sample_block(text):
@@ -17,16 +25,6 @@ def test_650_characters_produce_two_overlapping_chunks():
 
 def test_blank_block_does_not_create_chunks():
     assert chunk_blocks([sample_block(" \n ")]) == []
-
-
-from unittest.mock import Mock
-
-import pytest
-from fastapi.testclient import TestClient
-
-from rag_app.embedding import Embedder, EmbeddingError
-from rag_app.main import create_app
-from rag_app.vectorstore import VectorStore, VectorStoreError
 
 
 def embedder(tmp_path, post):

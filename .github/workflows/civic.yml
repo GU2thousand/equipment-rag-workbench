@@ -1,0 +1,143 @@
+name: CivicKB offline checks
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  PYTHONPATH: backend
+  OPENBLAS_NUM_THREADS: "1"
+  OMP_NUM_THREADS: "1"
+  NEXT_TELEMETRY_DISABLED: "1"
+
+jobs:
+  backend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.9.27"
+          enable-cache: false
+      - run: uv sync --frozen --project backend --python 3.12
+      - name: Lint backend, evaluation and tools
+        run: >-
+          backend/.venv/bin/ruff check --isolated --select E4,E7,E9,F
+          backend/rag_app backend/tests backend/integration evaluation tools
+      - name: Backend unit, retrieval, citation and permission regressions
+        run: backend/.venv/bin/python -m pytest -q -rs backend/tests
+      - name: Evaluation tests
+        run: backend/.venv/bin/python -m pytest -q evaluation/tests
+
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CIVIC_PG_DSN: postgresql://civic@127.0.0.1:25439/civic
+      CIVIC_REDIS_URL: redis://127.0.0.1:26389/0
+      CIVICKB_MILVUS_TEST_URI: http://127.0.0.1:29539
+      CIVICKB_MILVUS_WRITE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.9.27"
+          enable-cache: false
+      - run: uv sync --frozen --project backend --python 3.12
+      - name: PostgreSQL migrations, GraphQL, Redis and Milvus integration
+        run: |
+          password=$(openssl rand -hex 32)
+          echo "::add-mask::$password"
+          CIVIC_DB_PASSWORD="$password" docker compose -p "integration-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            -f infra/civic.yaml --profile vectors up -d --wait --wait-timeout 420
+          PGPASSWORD="$password" backend/.venv/bin/python -m pytest -q backend/integration
+
+  equipment-web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - run: npm --prefix frontend ci --ignore-scripts --no-fund --no-audit
+      - run: npm --prefix frontend run lint
+      - run: npm --prefix frontend test
+      - name: TypeScript project checks and Vite production build
+        run: npm --prefix frontend run build
+
+  civic-demo:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CIVIC_API_URL: http://127.0.0.1:28420
+      CIVIC_WEB_URL: http://127.0.0.1:28421
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.9.27"
+          enable-cache: false
+      - run: uv sync --frozen --project backend --python 3.12
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - run: npm --prefix civic-web ci --ignore-scripts --no-fund --no-audit
+      - run: npm --prefix civic-web run lint
+      - run: npm --prefix civic-web run typecheck
+      - run: npm --prefix civic-web test
+      - run: npm --prefix civic-web run build
+      - run: npm --prefix civic-web/e2e ci --omit=dev --ignore-scripts --no-fund --no-audit
+      - name: Evaluate all synthetic dev questions offline
+        run: backend/.venv/bin/python -m evaluation.civic_eval dev --out runs/dev
+      - name: Publish the demo and check HTTP, GraphQL and the production UI
+        env:
+          CIVIC_PG_DSN: postgresql://civic@127.0.0.1:25439/civic
+          CIVIC_PG_SCHEMA: civic_demo
+          CIVIC_REDIS_URL: redis://127.0.0.1:26389/0
+        run: |
+          password=$(openssl rand -hex 32)
+          echo "::add-mask::$password"
+          CIVIC_DB_PASSWORD="$password" docker compose -p "demo-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            -f infra/civic.yaml up -d --wait --wait-timeout 120 postgres redis
+          export PGPASSWORD="$password"
+          backend/.venv/bin/python -m rag_app.core.server migrate
+          backend/.venv/bin/python -m rag_app.core.server seed --root runtime/demo
+          backend/.venv/bin/python -m rag_app.core.server publish-evaluation --root runtime/demo --input runs/dev
+
+          chrome=$(command -v google-chrome)
+          staff=$(openssl rand -hex 32)
+          publisher=$(openssl rand -hex 32)
+          echo "::add-mask::$staff"
+          echo "::add-mask::$publisher"
+          CIVIC_STAFF_TOKEN="$staff" CIVIC_PUBLISH_TOKEN="$publisher" \
+            backend/.venv/bin/python -m rag_app.core.server serve --root runtime/demo --host 127.0.0.1 --port 28420 &
+          api=$!
+          unset PGPASSWORD CIVIC_PG_DSN CIVIC_PG_SCHEMA CIVIC_REDIS_URL
+          (cd civic-web && exec ./node_modules/.bin/next start --hostname 127.0.0.1 --port 28421) &
+          web=$!
+          trap 'kill "$api" "$web" 2>/dev/null || true' EXIT
+          for url in "$CIVIC_API_URL/v1/health" "$CIVIC_WEB_URL/" "$CIVIC_WEB_URL/v1/health"; do
+            curl -fsS --retry 60 --retry-connrefused --retry-delay 2 --max-time 10 --output /dev/null "$url"
+          done
+          backend/.venv/bin/python tools/smoke.py
+          CHROME_PATH="$chrome" CIVIC_EVIDENCE_DIR="$RUNNER_TEMP/civic-public" \
+            CIVIC_STAFF_TOKEN="$staff" CIVIC_PUBLISH_TOKEN="$publisher" npm --prefix civic-web/e2e test
