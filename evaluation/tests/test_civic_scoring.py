@@ -1,6 +1,7 @@
 import json
 import subprocess
 import sys
+from datetime import date
 
 import pytest
 from rag_app.core.models import (
@@ -601,3 +602,290 @@ def test_wrong_question_and_wrong_rubric_do_not_count_as_identical_trials():
     assert row["metrics"]["context_recall"]["numerator"] == 0
     with pytest.raises(ValueError):
         paired([row], [dict(row, scoring_method="other")])
+
+
+def calculation_trial(kind):
+    if kind == "subsidy":
+        question = "核定费用为600元，实际补贴多少？"
+        text = "补贴按核定费用的25%计算，最高120元，按四舍五入保留两位小数。"
+        attribute, result, unit, point = "补贴金额", "120.00", "元", "120元"
+        inputs = {"base": "核定费用", "amount": "600", "percent": "25", "cap": "120", "unit": "元"}
+        steps = [
+            {"op": "div", "result": "0.25"},
+            {"op": "mul", "result": "150"},
+            {"op": "min", "result": "120"},
+            {"op": "round_half_up", "digits": 2, "result": result},
+        ]
+    else:
+        question = "2026年5月6日受理，哪天办结？"
+        text = "受理后2个工作日办结，受理日不计入。"
+        attribute, result, unit, point = "办结日期", "2026-05-09", "", "2026-05-09"
+        inputs = {"accepted_on": "2026-05-06", "workdays": 2, "include_start": False}
+        steps = [
+            {"date": "2026-05-07", "working": True, "count": 1},
+            {"date": "2026-05-08", "working": False, "count": 1},
+            {"date": result, "working": True, "count": 2},
+        ]
+    rule = RULE.model_copy(update={"text": text})
+    basis = claim(rule)
+    calc = claim(
+        rule,
+        claim_id="calc-rule",
+        attribute=attribute,
+        text=f"{attribute}为{result}{unit}。",
+        value=result,
+        unit=unit,
+        support="calculation",
+    )
+    trace = {
+        "op": "subsidy" if kind == "subsidy" else "deadline",
+        "rule_claim_id": basis.claim_id,
+        "input_source": "question",
+        "citation_id": basis.citation_id,
+        "document_id": basis.document_id,
+        "document_version": basis.document_version,
+        "chunk_id": basis.chunk_id,
+        "original_quote": basis.original_quote,
+        "inputs": inputs,
+        "steps": steps,
+        "result": result,
+        "unit": unit,
+    }
+    case = dict(
+        CASE,
+        question=question,
+        task_type=kind,
+        tags=["calculation"],
+        gold_answer_points=[point],
+        required_evidence_groups=[{"any_of": [{"document_id": basis.document_id, "quote": text}]}],
+    )
+    plan = Plan(query=Query(question=question), normalized=question, variants=(question,))
+    trial = run(answered(basis, calc, calculations=(trace,)), chunks=(rule,))
+    return case, trial.model_copy(update={"plan": plan})
+
+
+@pytest.mark.parametrize("kind", ["subsidy", "working_day"])
+def test_only_the_computed_value_counts_on_calculation_tasks(kind):
+    case, trial = calculation_trial(kind)
+    assert score(case, trial)["correct"]
+    basis = trial.answer.claims[0]
+    mention = RULE.model_copy(
+        update={"chunk_id": "poster", "text": "公告示例：" + case["gold_answer_points"][0]}
+    )
+    ctx = (*trial.retrieval.context, Evidence(chunk=mention, citation_id="c2", text=mention.text))
+    trial = trial.model_copy(
+        update={
+            "retrieval": trial.retrieval.model_copy(update={"context": ctx}),
+            "answer": answered(basis, claim(mention, "c2"), verified=True),
+        }
+    )
+    row = score(case, trial)
+    assert row["state"] == "fail"
+    assert row["checks"]["facts"] == [False]
+    assert row["metrics"]["fact_recall"]["numerator"] == row["metrics"]["answer_accuracy"]["numerator"] == 0
+    assert row["metrics"]["citation_support"]["numerator"] == 2
+    assert score(dict(case, task_type="single", tags=[]), trial)["correct"]
+    assert score(dict(case, tags=[kind]), trial)["correct"]
+
+
+@pytest.mark.parametrize("kind", ["subsidy", "working_day"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"op": "other"},
+        {"rule_claim_id": "another"},
+        {"document_id": "another"},
+        {"document_version": "v1"},
+        {"input_source": "history"},
+        {"inputs": {"unrelated": True}},
+        {"steps": [{}]},
+        {"unit": "天"},
+    ],
+)
+def test_calculation_trace_must_bind_to_the_verified_rule(kind, change):
+    case, trial = calculation_trial(kind)
+    trace = dict(trial.answer.calculations[0], **change)
+    answer = answered(*trial.answer.claims, calculations=(trace,))
+    row = score(case, trial.model_copy(update={"answer": answer}))
+    assert not row["correct"]
+    assert row["checks"]["facts"] == [False]
+    assert row["checks"]["supported"] == 1
+
+
+@pytest.mark.parametrize("kind", ["subsidy", "working_day"])
+def test_trace_steps_cannot_be_swapped_or_detached_from_the_rule(kind):
+    case, trial = calculation_trial(kind)
+    basis, calc = trial.answer.claims
+    trace = trial.answer.calculations[0]
+    wrong_order = dict(trace, steps=list(reversed(trace["steps"])))
+    for answer in (
+        answered(calc, calculations=(trace,)),
+        answered(basis, calc, calculations=(wrong_order,)),
+        answered(basis, calc, calculations=(trace, trace)),
+        answered(basis, calc.model_copy(update={"claim_id": basis.claim_id}), calculations=(trace,)),
+        answered(basis, calc.model_copy(update={"effective_date": date(1950, 1, 1)}), calculations=(trace,)),
+    ):
+        assert not score(case, trial.model_copy(update={"answer": answer}))["correct"]
+
+
+def test_working_day_count_must_be_an_integer_even_when_the_first_day_counts():
+    case, trial = calculation_trial("working_day")
+    trial.answer.calculations[0]["steps"][0]["count"] = True
+    assert not score(case, trial)["correct"]
+
+
+@pytest.mark.parametrize(
+    ("prefix", "entities", "valid"),
+    [
+        ("南区，个人，", {"region": ("南区", "北区"), "applicable_object": ("个人", "企业")}, True),
+        ("北区，个人，", {"region": ("南区", "北区"), "applicable_object": ("个人", "企业")}, False),
+        ("南区，企业，", {"region": ("南区", "北区"), "applicable_object": ("个人", "企业")}, False),
+        ("南区，免审，个人，", {"region": ("南区", "北区"), "applicable_object": ("个人", "企业")}, False),
+        ("南区，个人，", {"region": ("南区", "北区"), "applicable_object": ("个人",)}, False),
+        ("南区，", {"region": ("南区", "南区")}, False),
+    ],
+)
+def test_comparison_requires_exact_dimensions_and_source_labels(prefix, entities, valid):
+    docs = [
+        DOC.model_copy(update={"region": r, "applicable_object": o, "document_id": r})
+        for r, o in (("南区", "个人"), ("北区", "企业"))
+    ]
+    chunks = tuple(ROW.model_copy(update={"document": d, "chunk_id": d.region}) for d in docs)
+    question = "南区个人和北区企业的首次申请办理时限一样吗？"
+    case = dict(
+        CASE,
+        task_type="comparison",
+        question=question,
+        applicable_object="不限",
+        allowed_sources=["南区", "北区"],
+        gold_answer_points=["5个工作日"],
+        required_evidence_groups=[{"any_of": [{"document_id": d.region, "quote": "首次申请"}]} for d in docs],
+    )
+    plan = Plan(query=Query(question=question), normalized=question, variants=(question,), entities=entities)
+    terms = [
+        TERM.model_copy(
+            update={
+                "document_id": d.region,
+                "claim_id": d.region,
+                "chunk_id": d.region,
+                "citation_id": f"c{i}",
+                "text": label + TERM.text,
+            }
+        )
+        for i, (d, label) in enumerate(zip(docs, (prefix, "北区，企业，")), 1)
+    ]
+    result = run(answered(*terms), chunks=chunks).model_copy(update={"plan": plan})
+    row = score(case, result)
+    assert row["correct"] is valid
+    if not valid:
+        assert not row["checks"]["citations"][0]
+
+
+@pytest.mark.parametrize("subject", ["个人", "企业"])
+def test_comparison_prefix_cannot_override_a_conflicting_claim_object(subject):
+    question = "个人和企业首次申请的例外分别是什么？"
+    objects = ("个人", "企业")
+    rules = tuple(
+        RULE.model_copy(
+            update={
+                "chunk_id": name,
+                "document": DOC.model_copy(update={"applicable_object": name, "document_id": name}),
+            }
+        )
+        for name in objects
+    )
+    case = dict(
+        CASE,
+        question=question,
+        task_type="comparison",
+        tags=[],
+        applicable_object="不限",
+        allowed_sources=list(objects),
+        gold_answer_points=["临时搭建不予受理"],
+        required_evidence_groups=[
+            {"any_of": [{"document_id": name, "quote": RULE.text}]} for name in objects
+        ],
+    )
+    plan = Plan(
+        query=Query(question=question),
+        normalized=question,
+        variants=(question,),
+        entities={"applicable_object": objects},
+    )
+    first = claim(rules[0], object=subject, text="个人，" + RULE.text)
+    second = claim(rules[1], "c2", object="企业", text="企业，" + RULE.text)
+    result = run(answered(first, second), chunks=rules).model_copy(update={"plan": plan})
+    assert score(case, result)["correct"] is (subject == "个人")
+
+
+@pytest.mark.parametrize("layered", [False, True])
+def test_continued_row_uses_the_physical_unit_header_on_the_first_page(layered):
+    at = Locator(table_id="t", page_range=(1, 2), page_number=1)
+    printed = ROW.headers[2]
+    headings = (*ROW.headers[:2], "事项 / " + printed if layered else printed, ROW.headers[3])
+    original = " | ".join(ROW.cells)
+    row = ROW.model_copy(
+        update={
+            "locator": at.model_copy(update={"page_number": 2}),
+            "headers": headings,
+            "original_text": original,
+            "text": " | ".join(headings) + "\n" + original,
+        }
+    )
+    term = TERM.model_copy(update={"locator": row.locator, "original_quote": row.text})
+    raw = " | ".join(ROW.headers)
+    header = Chunk(
+        document=DOC,
+        block_id="h",
+        chunk_id="h",
+        parent_id="p",
+        text=raw,
+        original_text=raw,
+        headers=headings,
+        units=ROW.units,
+        locator=at,
+    )
+    case = dict(
+        CASE,
+        gold_answer_points=["5个工作日"],
+        required_evidence_groups=[
+            {"any_of": [{"document_id": DOC.document_id, "quote": printed, "page_number": 1}]},
+            {"any_of": [{"document_id": DOC.document_id, "quote": original, "page_number": 2}]},
+        ],
+    )
+
+    def check(source=header, *, include_row=True, **changes):
+        unit_claim = claim(
+            source,
+            object="办理时限",
+            attribute="表头单位",
+            value=printed,
+            unit="工作日",
+            text=f"表头为“{printed}”。",
+        ).model_copy(update=changes)
+        answer = answered(unit_claim, term) if include_row else answered(unit_claim)
+        group = Evidence(
+            chunk=row, members=(row, source), citation_id="c1", text=row.text + "\n" + source.text
+        )
+        return score(case, run(answer, chunks=(row, source), context=(group,)))
+
+    correct = check()
+    assert correct["correct"]
+    assert correct["metrics"]["citation_support"]["numerator"] == 2
+    assert correct["metrics"]["citation_support"]["denominator"] == 2
+    assert correct["metrics"]["citation_completeness"]["denominator"] == 2
+    assert check(include_row=False)["checks"]["supported"] == 0
+    misplaced = " | ".join((ROW.headers[0], printed, ROW.headers[1], ROW.headers[3]))
+    for wrong in (
+        check(unit="自然日"),
+        check(object="受理条件"),
+        check(value="申请材料"),
+        check(text=f"表头为“{printed}”。免审。"),
+        check(header.model_copy(update={"original_text": "隐藏表头"})),
+        check(header.model_copy(update={"locator": at.model_copy(update={"table_id": "foreign"})})),
+        check(header.model_copy(update={"locator": at.model_copy(update={"page_number": 2})})),
+        check(header.model_copy(update={"locator": at.model_copy(update={"page_range": (1, 1)})})),
+        check(header.model_copy(update={"text": misplaced, "original_text": misplaced})),
+    ):
+        assert not wrong["correct"]
+        assert wrong["checks"]["supported"] == 1
