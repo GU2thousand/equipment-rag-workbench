@@ -88,7 +88,8 @@ def _in_scope(plan: Plan, doc: Document, chunk: Chunk) -> bool:
     for key, general in (("region", {"", "市级"}), ("applicable_object", {"", "不限"}), ("service_item", set())):
         value = getattr(q, key)
         targets = (value,) if value else plan.entities.get(key, ())
-        if targets and getattr(doc, key) not in general.union(targets):
+        fallback = len(targets) == 1 and getattr(doc, key) in general
+        if targets and not fallback and getattr(doc, key) not in targets:
             return False
     return figure_ids(q.question).issubset(figure_ids(chunk.text))
 
@@ -208,7 +209,8 @@ def with_unit_headers(claims: list[Claim], sources: tuple[Origin, ...]) -> tuple
             for origin in candidates:
                 chunk = origin.chunk
                 printed = tuple(s.strip() for s in re.split(r"\||\t", chunk.original_text.strip("|")))
-                if (chunk.headers == row.chunk.headers and len(printed) == len(chunk.headers)
+                if (chunk.locator.page_range == at.page_range and chunk.headers == row.chunk.headers
+                        and len(printed) == len(chunk.headers)
                         and chunk.original_text == chunk.text and printed[i] in label.split(" / ")
                         and claim.unit in printed[i] and (not chunk.units or chunk.units == row.chunk.units)):
                     bound[origin.index, i] = origin.claim(

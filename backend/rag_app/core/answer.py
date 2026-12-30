@@ -63,7 +63,7 @@ _ROW_FIELDS = {"受理条件", "办理时限", "申请材料"}
 _TERMS = {domain: aliases(terms) for domain, terms in ATTRIBUTES.items()}
 _CIVIC_REQUEST = re.compile(
     r"如何|哪些|是否|什么|申请|办理|有关|需要|规定|可以|多少|受理|能否|能不能|要求|申报|政策|"
-    r"工作日|提交|指南|当前|现在|现行|有效|依据|根据|首次|什么|材料|例外|情况|脚注|第\d+[页张]"
+    r"工作日|提交|指南|当前|现在|现行|有效|依据|根据|首次|材料|例外|情况|脚注|第\d+[页张]"
 )
 _BIGRAM = re.compile(r"(?=([\u3400-\u9fff]{2}))")
 _ILLUSTRATION = re.compile(
@@ -111,6 +111,8 @@ def _missing_records(question: str) -> bool:
 
 
 def _fields(claim: Claim, plan: Plan) -> set[str]:
+    if claim.locator.table_id and claim.attribute == "例外":
+        return {"例外"}
     if claim.support == "table":
         return {_TERMS[plan.query.domain].get(claim.attribute, claim.attribute)}
     fields = attributes(claim.original_quote, plan)
@@ -128,9 +130,9 @@ def _specific_matches(candidates: list[Claim], plan: Plan) -> set[str]:
     scope = {plan.query.region, plan.query.applicable_object, plan.query.service_item, *plan.models}
     if plan.query.domain == "civic":
         scope.update(aliases(ROWS))
-        for key in ("region", "applicable_object", "service_item", "document_name", "document_number"):
+        for key in ("region", "applicable_object", "service_item", "document_name", "document_number", "document_alias"):
             scope.update(plan.entities.get(key, ()))
-    for term in sorted(scope, key=len, reverse=True):
+    for term in sorted(scope, key=lambda term: (-len(term), term)):
         if term:
             question = question.replace(term, " ")
     if plan.query.domain == "equipment":
@@ -184,6 +186,7 @@ def _select(plan: Plan, sources: tuple[Origin, ...]) -> tuple[Claim, ...]:
     originals = {(s.table, s.chunk.text) for s in sources if not s.chunk.cells and not s.chunk.headers}
     locations = {field: plan.entities["exception_" + field] for field in ("page_number", "slide_number")
                  if plan.entities.get("exception_" + field)}
+    pinned_note = locations or ("例外" in required and (plan.query.page_number or plan.query.slide_number))
     for claim in candidates:
         if (plan.query.domain == "equipment" and not safety
                 and not _HAZARD.search(plan.query.question)
@@ -192,11 +195,11 @@ def _select(plan: Plan, sources: tuple[Origin, ...]) -> tuple[Claim, ...]:
         fields = _fields(claim, plan)
         if specific_exception and claim.claim_id not in matches:
             continue
-        key = claim.document_id, claim.effective_date, claim.text
+        key = claim.document_id, claim.effective_date, claim.text, claim.locator.table_id
         source = by_chunk[claim.effective_date, claim.chunk_id]
         signature = source.table, claim.original_quote
         note = signature in parent_notes
-        if note and source.chunk.cells and (signature in originals or locations):
+        if note and source.chunk.cells and (signature in originals or pinned_note):
             continue
         if "例外" in fields and any(str(getattr(claim.locator, k)) not in v for k, v in locations.items()):
             continue
@@ -222,9 +225,16 @@ def _select(plan: Plan, sources: tuple[Origin, ...]) -> tuple[Claim, ...]:
                 relevant = True
         if relevant:
             selected.setdefault(key, claim)
-    used = {(c.document_id, c.effective_date) for c in selected.values()}
+    used = {}
+    for claim in selected.values():
+        tables = used.setdefault((claim.document_id, claim.effective_date), set())
+        if claim.support == "table":
+            tables.add(claim.locator.table_id)
     for key, exception in exceptions.items():
-        if key[:2] in used:
+        tables = used.get(key[:2])
+        if tables and exception.locator.table_id and exception.locator.table_id not in tables:
+            selected.pop(key, None)
+        elif tables is not None:
             selected[key] = exception
     claims = list(selected.values())
     if safety:
