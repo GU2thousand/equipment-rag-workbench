@@ -187,6 +187,15 @@ def _catalog(documents: tuple[Document, ...]) -> tuple[_Sources, _Scopes]:
     return sources, scopes
 
 
+def _district_prefix(prefix: str, documents: list[Document]) -> bool:
+    for doc in documents:
+        if doc.domain == "civic" and doc.region and prefix.endswith(doc.region):
+            lead = prefix.removesuffix(doc.region)
+            if not lead or _NUMBER_LEAD.fullmatch(lead):
+                return True
+    return False
+
+
 def _sources(text: str, catalog: _Sources, entities: _Entities) -> tuple[tuple[str, ...], str]:
     folded = text.casefold()
     known = sorted((key for key in catalog if key in folded), key=len, reverse=True)
@@ -210,7 +219,8 @@ def _sources(text: str, catalog: _Sources, entities: _Entities) -> tuple[tuple[s
             before = text[max(0, match.start() - 2):match.start()]
             after = text[match.end():match.end() + 2]
             if (_NUMBER.search(raw) and not _NUMBER_LEAD.search(before)
-                    and (issuer := re.search(r"\w+$", text[:match.start()]))):
+                    and (issuer := re.search(r"\w+$", text[:match.start()]))
+                    and not _district_prefix(issuer[0], catalog[key])):
                 unknown.append(issuer[0] + raw)
                 return " "
             if re.search(_CODE_JOIN + "$", before + raw[0]) or re.match(_CODE_JOIN, raw[-1] + after):

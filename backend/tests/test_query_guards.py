@@ -78,6 +78,20 @@ def test_unknown_issuer_cannot_match_a_known_suffix(bench, prefix):
     assert bench.ask(Query(question="根据" + question)).answer.verified
 
 
+@pytest.mark.parametrize("prefix", ["按滨泽区", "滨泽区", "根据滨泽区", "申请人问，查阅滨泽区"])
+def test_document_number_after_its_full_district_is_unambiguous(bench, prefix):
+    result = bench.ask(Query(question=prefix + "泽港〔2025〕38号第２页的申请材料？"))
+    assert result.plan.sources == ("new",)
+    assert result.plan.query.region == "滨泽区"
+    assert result.answer.verified and "测绘图" in result.answer.answer
+
+
+@pytest.mark.parametrize("prefix", ["按西滨泽区", "北滨泽区", "根据滨泽区北", "按滨泽", "按远岸区"])
+def test_partial_or_other_district_does_not_authorize_an_issuer(bench, prefix):
+    result = bench.ask(Query(question=prefix + "泽港〔2025〕38号第2页的申请材料？"))
+    assert not result.answer.claims and not result.retrieval.context
+
+
 @pytest.mark.parametrize(("field", "before", "after"), [
     ("工作压力", "多于5 kPa", "少于5 kPa"), ("工作压力", "不多于5 kPa", "不少于5 kPa"),
     ("额定电压", "3 kV", "3 mV"), ("额定电压", "3 mV", "3 MV"),
