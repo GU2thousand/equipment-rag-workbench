@@ -110,3 +110,13 @@ def test_valid_second_action_may_name_the_same_model(tail):
 def test_do_not_borrow_steps_after_an_explicit_subject_change_without_a_code():
     text = "TW71 " + FIRST + "。随后确认其他型号的图标变灰。"
     assert ask(text, "TW71 " + QUESTION).reason_code == "UNCOVERED"
+
+
+def test_label_alone_cannot_supply_the_model_for_a_later_procedure():
+    text = "TW71 展签。随后确认播放故障时先停止动画，再核对图标。"
+    assert ask(text, "TW71 " + QUESTION).reason_code == "UNCOVERED"
+
+
+@pytest.mark.parametrize("tail", ["。随后联系 BX77 值班员。", "。\n随后联系值班员。"])
+def test_an_unbound_contact_in_the_same_chunk_cannot_complete_a_step(tail):
+    assert ask(FIRST + tail).reason_code == "UNCOVERED"
