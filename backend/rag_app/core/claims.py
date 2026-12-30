@@ -243,13 +243,16 @@ def with_unit_headers(claims: list[Claim], sources: tuple[Origin, ...]) -> tuple
         if not at.page_range or not at.page_number or at.page_number <= at.page_range[0]:
             continue
         candidates = [s for s in headers.get(row.table, ()) if s.chunk.locator.page_number == at.page_range[0]]
-        if not candidates:
-            continue
         for i, (label, value) in enumerate(zip(row.chunk.headers, row.chunk.cells, strict=True)):
             if _quantity(value):
                 continue
             unit = row.chunk.units[i] if row.chunk.units else ""
             if _column(label, unit, value) != (claim.attribute, claim.value, claim.unit):
+                continue
+            if not candidates:
+                printed_units = row.chunk.repeated_units
+                if row.chunk.char_range is not None and (i >= len(printed_units) or printed_units[i] != unit):
+                    return ()
                 continue
             for origin in candidates:
                 chunk = origin.chunk
@@ -285,17 +288,12 @@ def _table(origin: Origin, plan: Plan) -> Iterator[Claim]:
         subject = _ROW_NAMES.get(subject, subject)
     if (rows := plan.entities.get("row")) and subject not in rows:
         return
-    pinned = plan.query.page_number if chunk.char_range is not None else None
-    span = chunk.locator.page_range
     for i, (header, cell) in enumerate(zip(chunk.headers, chunk.cells, strict=True)):
         if i == subject_index:
             continue
         column = _column(header, chunk.units[i] if chunk.units else "", cell)
         if column:
             attribute, value, unit = column
-            if (pinned and span and pinned > span[0] and unit and not _quantity(cell)
-                    and (i >= len(chunk.repeated_units) or chunk.repeated_units[i] != unit)):
-                continue
             field = _TERMS[plan.query.domain].get(attribute, attribute)
             if (field in _DIMENSIONS and (plan.query.domain == "equipment" or numbers(value))
                     and _UNITS.get(unit, unit) not in _DIMENSIONS[field]):
@@ -303,10 +301,8 @@ def _table(origin: Origin, plan: Plan) -> Iterator[Claim]:
             yield origin.claim(f"col{i}", quote, subject, attribute,
                                text=f"{chunk.cells[subject_index]}的{attribute}为{value}{unit}。",
                                value=value, unit=unit, support="table")
-    if pinned:
-        return
     for i, note in enumerate(chunk.footnotes):
-        if note and note in chunk.text:
+        if note and note in chunk.text and (chunk.char_range is None or note in chunk.original_text):
             yield origin.claim(f"note{i}", note, subject, "例外", value=note)
 
 

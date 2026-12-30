@@ -109,6 +109,24 @@ def test_pinned_continuation_accepts_a_unit_in_its_own_header_or_cell_and_its_ow
     }
 
 
+@pytest.mark.parametrize(("model", "note", "repeat", "verified"), [
+    ("T73", True, SHORT, False),
+    ("T73-Pro", False, SHORT, False),
+    ("T73-Pro", False, HEADER, True),
+    ("T73", False, SHORT, True),
+])
+def test_retrieving_just_a_row_never_transfers_authorship_of_another_page(model, note, repeat, verified):
+    source = manual(note=note, repeat=repeat)
+    result = voltage(source, model)
+    assert result.answer.verified
+    item = next(e for e in result.retrieval.context if e.chunk.cells and e.chunk.cells[0] == model)
+    isolated = item.model_copy(update={"members": (), "text": item.chunk.text})
+    answer = generate(result.plan, (isolated,), (source.document,), Options(), today=NOW)
+    assert answer.verified is verified
+    if not verified:
+        assert answer.reason_code == "UNCOVERED" and not answer.claims
+
+
 def compact_result(note=True):
     text = "型号 | 额定电压（V）\nT73 | 12\nT73-Pro | 24" + ("\n" + NOTE if note else "")
     bench = Workbench((manual(note=note),), options=Options(mode="bm25", max_chars=len(text)), today=NOW)
