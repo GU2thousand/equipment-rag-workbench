@@ -2,7 +2,15 @@ import re
 from datetime import date
 from typing import Annotated, Literal, Self
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, HttpUrl, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    HttpUrl,
+    field_validator,
+    model_validator,
+)
 
 Domain = Literal["civic", "equipment"]
 Status = Literal["ACTIVE", "DEPRECATED", "EXPIRED", "PENDING_REVIEW"]

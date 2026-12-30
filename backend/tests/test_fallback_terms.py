@@ -3,7 +3,6 @@ from hashlib import sha256
 from unittest.mock import patch
 
 import pytest
-
 from rag_app.core.models import Document, Options, Query
 from rag_app.core.parsing import parse_document
 from rag_app.core.pipeline import Workbench

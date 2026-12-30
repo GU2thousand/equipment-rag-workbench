@@ -16,10 +16,9 @@ from evaluation.evidence import (
     map_evidence,
 )
 
-
 HASH = "a" * 64
 TEXT = "补办时限 １５ 日"
-DOCUMENT = dict(document_id="permit-v2", document_version="v2", source_hash=HASH)
+DOCUMENT = {"document_id": "permit-v2", "document_version": "v2", "source_hash": HASH}
 
 
 def target(**changes):
@@ -185,10 +184,10 @@ def test_standalone_cli_writes_a_new_report_without_source_text(tmp_path):
     data = output_path.read_bytes()
     assert json.loads(data)["groups"][0]["confirmed"][0]["chunk_id"] == "c1"
     assert "补办" not in data.decode()
-    assert subprocess.run(command, capture_output=True).returncode != 0
+    assert subprocess.run(command, capture_output=True, check=False).returncode != 0
     assert output_path.read_bytes() == data
     input_path.write_text('{"chunks": ["private-fixture"]}', encoding="utf-8")
-    failure = subprocess.run(command, capture_output=True)
+    failure = subprocess.run(command, capture_output=True, check=False)
     assert failure.returncode != 0 and b"private-fixture" not in failure.stderr
 
 

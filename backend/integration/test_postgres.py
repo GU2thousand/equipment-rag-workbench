@@ -8,7 +8,6 @@ from uuid import uuid4
 
 import psycopg
 import pytest
-
 from rag_app.core import postgres
 from rag_app.core.graphql_api import execute_query
 from rag_app.core.models import (

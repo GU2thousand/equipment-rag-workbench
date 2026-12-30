@@ -1,7 +1,6 @@
 from datetime import date
 
 import pytest
-
 from rag_app.core.graphql_api import execute_query
 from rag_app.core.models import Principal
 from rag_app.core.postgres import PostgresStore

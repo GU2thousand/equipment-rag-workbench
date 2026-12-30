@@ -25,7 +25,13 @@ from .claims import (
 from .dictionaries import ATTRIBUTES, CIVIC_TOPICS, OBJECTS, ROWS, aliases
 from .eligibility import valid_on
 from .models import Answer, Chunk, Claim, Document, Evidence, Options, Plan
-from .procedures import OPERATING, PROHIBITION, RECORDS, missing_records, prohibits_running_for_records
+from .procedures import (
+    OPERATING,
+    PROHIBITION,
+    RECORDS,
+    missing_records,
+    prohibits_running_for_records,
+)
 from .provider import StreamAdapter
 
 SemanticVerifier = Callable[[Claim, Chunk, Plan], bool]

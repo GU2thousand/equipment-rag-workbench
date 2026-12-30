@@ -4,22 +4,34 @@ from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
-
 from rag_app.answering import context_defaults
 from rag_app.core.models import (
-    Answer, Block, Chunk, Claim, Document, Evidence, Hit, Locator, Options,
-    Parsed, Plan, Principal, Query, Result, Retrieval,
+    Answer,
+    Block,
+    Chunk,
+    Claim,
+    Document,
+    Evidence,
+    Hit,
+    Locator,
+    Options,
+    Parsed,
+    Plan,
+    Principal,
+    Query,
+    Result,
+    Retrieval,
 )
 from rag_app.indexing import retrieval_profile
 
 
 def document(**changes):
-    fields = dict(
-        document_id="市级_1:v2.0", document_family_id="政策-1",
-        document_number="示例〔2026〕1号", document_version="2",
-        source_hash="ab" * 32, title="合成办理指南",
-        filename="办理指南 2.pdf", source_reference="synthetic://civic/指南-2.pdf",
-    )
+    fields = {
+        "document_id": "市级_1:v2.0", "document_family_id": "政策-1",
+        "document_number": "示例〔2026〕1号", "document_version": "2",
+        "source_hash": "ab" * 32, "title": "合成办理指南",
+        "filename": "办理指南 2.pdf", "source_reference": "synthetic://civic/指南-2.pdf",
+    }
     return Document(**(fields | changes))
 
 
@@ -162,7 +174,7 @@ def test_option_bounds():
 
 @pytest.mark.parametrize("status", ["refused", "clarify", "system_error"])
 def test_failure_cannot_return_facts(status):
-    failure = dict(status=status, answer="暂无结论", reason_code="UNCOVERED")
+    failure = {"status": status, "answer": "暂无结论", "reason_code": "UNCOVERED"}
     assert Answer(**failure).claims == ()
     with pytest.raises(ValidationError):
         Answer(**failure, citations=("c1",))

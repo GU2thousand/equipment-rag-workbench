@@ -8,8 +8,15 @@ from pathlib import Path
 from typing import Annotated, Literal, Self
 
 from openpyxl.utils.cell import range_boundaries
-from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt, ValidationError, model_validator
-
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    NonNegativeInt,
+    PositiveInt,
+    ValidationError,
+    model_validator,
+)
 
 Identifier = Annotated[str, Field(pattern=r"^\S+$")]
 Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]

@@ -3,7 +3,6 @@ from datetime import date
 from uuid import uuid4
 
 import pytest
-
 from rag_app.core.postgres import PostgresStore
 
 from .test_postgres import RESTRICTED, STAFF, item, query
