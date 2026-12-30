@@ -10,12 +10,15 @@ from time import monotonic
 from ..source_claims import normalized
 from .calculations import CalculationError, Calendar, compute
 from .claims import (
+    EQUIPMENT_UNITS,
     Origin,
     attributes,
     equipment_subjects,
     extension_allowed,
     facts,
+    measurement_key,
     origins,
+    same_device,
     supported,
     with_unit_headers,
 )
@@ -64,6 +67,7 @@ _NEGATED_STOP = re.compile(r"(?:不得|不要|不可|禁止|无需|不应|不能
 _CONTACT = re.compile(r"联系|联络|通知|报修|上报|拨打|转交|转接|转至|交由")
 _NEXT = re.compile(r"随后|再|然后|同时|接着|并|之后")
 _RUN = re.compile(r"(?:运行|运转|开机|通电|启动|重启|复现|操作|试机|重试)(?!日志|记录|说明|手册|参数|状态|数据)")
+_RUN_OBJECT = re.compile(rf"{_RUN.pattern}\s*([\w.-]+)")
 _ROW_FIELDS = {"受理条件", "办理时限", "申请材料"}
 _TERMS = {domain: aliases(terms) for domain, terms in ATTRIBUTES.items()}
 _CIVIC_REQUEST = re.compile(
@@ -88,7 +92,7 @@ def _stop(reason: str) -> Answer:
 
 
 def _render(claims: tuple[Claim, ...]) -> str:
-    return "\n".join(f"{c.text} [{c.citation_id}]" for c in claims)
+    return "\n".join(dict.fromkeys(f"{c.text} [{c.citation_id}]" for c in claims))
 
 
 def _safety(plan: Plan) -> bool:
@@ -118,7 +122,7 @@ def _missing_records(question: str) -> bool:
 def _fields(claim: Claim, plan: Plan) -> set[str]:
     if claim.locator.table_id and claim.attribute == "例外":
         return {"例外"}
-    if claim.support == "table":
+    if claim.support == "table" or (plan.query.domain == "equipment" and claim.attribute in EQUIPMENT_UNITS):
         return {_TERMS[plan.query.domain].get(claim.attribute, claim.attribute)}
     fields = attributes(claim.original_quote, plan)
     if _safety(plan) and _priority(claim.original_quote):
@@ -219,7 +223,8 @@ def _select(plan: Plan, sources: tuple[Origin, ...]) -> tuple[Claim, ...]:
         fields = _fields(claim, plan)
         if specific_exception and claim.claim_id not in matches:
             continue
-        key = claim.document_id, claim.effective_date, claim.text, claim.locator.table_id
+        key = (claim.document_id, claim.effective_date, claim.text, claim.locator.table_id,
+               claim.object, claim.attribute, claim.value, claim.unit)
         source = by_chunk[claim.effective_date, claim.chunk_id]
         signature = source.table, claim.original_quote
         note = signature in parent_notes
@@ -271,11 +276,35 @@ def _select(plan: Plan, sources: tuple[Origin, ...]) -> tuple[Claim, ...]:
     return with_unit_headers(claims, sources)
 
 
+def _hazard_subject(text: str) -> str:
+    hazard = _HAZARD.search(text)
+    if not hazard:
+        return ""
+    prefix = re.split(r"[，,。！？；;：:]", text[:hazard.start()])[-1].strip()
+    return re.sub(r"^(?:请问|遇到|当|若|如果)|(?:发生|出现|发现|运行)$", "", prefix)
+
+
 def _procedure_complete(plan: Plan, claims: tuple[Claim, ...]) -> bool:
     if not claims or not _priority(claims[0].text):
         return False
     if any(c.chunk_id == claims[0].chunk_id and _FOLLOW.match(c.original_quote) for c in claims[1:]):
         return False
+    first = _PROHIBIT.split(claims[0].original_quote, 1)[0]
+    requested = _hazard_subject(plan.query.question)
+    actual = _hazard_subject(first)
+    if not plan.models and requested not in actual and actual not in requested:
+        return False
+    for claim in claims:
+        quote = claim.original_quote
+        if not same_device(first, quote):
+            return False
+        for warning in _PROHIBIT.finditer(quote):
+            actor = re.split(r"[，,。！？；;：:]", quote[:warning.start()])[-1].strip()
+            if actor and not actor.endswith(("时", "前", "后", "下")) and actor not in first:
+                return False
+            for target in _RUN_OBJECT.finditer(quote, warning.end()):
+                if target[1] not in first and not re.fullmatch(r"[该本]?(?:设备|机器|装置)", target[1]):
+                    return False
     text = "\n".join(c.text for c in claims)
     if _NEGATED_STOP.search(text):
         return False
@@ -299,12 +328,13 @@ def _coverage(plan: Plan, claims: tuple[Claim, ...], sources: tuple[Origin, ...]
         return "UNCOVERED"
     days = plan.query.compare_dates or (plan.query.as_of or today,)
     fields = [(c, _fields(c, plan)) for c in claims if c.support != "calculation" and c.attribute != "表头单位"]
-    if plan.query.domain == "equipment":
-        targets = equipment_subjects(plan.query.question)
+    equipment = plan.query.domain == "equipment"
+    objects = equipment_subjects(plan.query.question) if equipment else set()
+    if objects:
         for day in days:
             mentioned = set().union(*(equipment_subjects(c.original_quote)
                                       for c, _ in fields if c.effective_date == day))
-            if targets - mentioned:
+            if objects - mentioned:
                 return "UNCOVERED"
     docs = {s.chunk.document.document_id: s.chunk.document for s in sources}
     comparisons = [key for key in ("region", "applicable_object", "service_item")
@@ -313,17 +343,19 @@ def _coverage(plan: Plan, claims: tuple[Claim, ...], sources: tuple[Origin, ...]
     for claim, fs in fields:
         scope = (claim.effective_date, *(getattr(docs[claim.document_id], key) for key in comparisons))
         scopes.setdefault(scope, []).append((claim, fs))
-    subjects = {c.claim_id: normalized(c.object).upper().split("、") for c, _ in fields}
+    subjects = {c.claim_id: normalized(c.object).upper() for c, _ in fields}
     targets = plan.models or plan.entities.get("row") or ("",)
-    for subject, *scope in product(targets, days, *(plan.entities[key] for key in comparisons)):
+    for obj, subject, *scope in product(objects or ("",), targets, days, *(plan.entities[key] for key in comparisons)):
         group = [(c, fs) for c, fs in scopes.get(tuple(scope), ()) if (
-            not subject or subject in subjects[c.claim_id] or "例外" in fs
+            not obj or obj == c.object or equipment_subjects(c.original_quote) == {obj}
+        ) and (
+            not subject or subject == subjects[c.claim_id] or (not equipment and "例外" in fs)
             or (plan.entities.get("row") and not fs.intersection(_ROW_FIELDS))
             or ("calculation" in plan.intents and c.support == "extractive")
         )]
         if not group or set(plan.required).difference(*(fs for _, fs in group)):
             return "UNCOVERED"
-        if subject and not any(subject in subjects[c.claim_id] for c, _ in group):
+        if subject and not any(subject == subjects[c.claim_id] for c, _ in group):
             return "UNCOVERED"
     bound = {(c.document_id, c.parent_id, c.locator.table_id, c.original_quote, c.effective_date) for c in claims}
     used = {c.chunk_id for c in claims if c.support == "table"}
@@ -337,13 +369,15 @@ def _coverage(plan: Plan, claims: tuple[Claim, ...], sources: tuple[Origin, ...]
             scope = claim.effective_date, claim.object
             if eligibility.setdefault(scope, admitted) != admitted:
                 return "CONFLICT"
-        if claim.support == "table" or (
+        field = _TERMS[plan.query.domain].get(claim.attribute, claim.attribute)
+        measured = equipment and field in EQUIPMENT_UNITS
+        if measured or claim.support == "table" or (
             claim.support == "extractive" and claim.unit and claim.attribute in {"办理时限", "标准期限", "保修"}
         ):
             doc = docs[claim.document_id]
             key = (doc.region, doc.service_item, doc.applicable_object, claim.effective_date,
-                   claim.object, claim.attribute)
-            value = claim.value, claim.unit
+                   normalized(claim.object).upper(), field)
+            value = measurement_key(claim.value, claim.unit) if measured else (claim.value, claim.unit)
             if values.setdefault(key, value) != value:
                 return "CONFLICT"
     return None

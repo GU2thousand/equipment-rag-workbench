@@ -22,8 +22,12 @@ _UNIT = re.compile(
 )
 FOOTNOTE = re.compile(r"^(?:注(?:意|释)?\d*|备注|说明|例外(?:条件)?|除外|特别提示|notes?)\s*[:：]|^[*＊※]", re.IGNORECASE)
 _PAGE = re.compile(r"^(?:第\s*\d+\s*页(?:\s*共\s*\d+\s*页)?|page\s+\d+(?:\s+of\s+\d+)?)$", re.IGNORECASE)
-_CHAPTER = re.compile(r"^第[一二三四五六七八九十百零〇\d]+([编章节条款])|^(?:chapter|section)\s+\d+", re.IGNORECASE)
+_CHAPTER = re.compile(
+    r"^第[一二三四五六七八九十百零〇\d]+([编章节条款])|^(?:chapter|section)\s+\d+|"
+    r"^\d+(?:[.．]\d+)*[.．、]\s*[^\d\s]", re.IGNORECASE,
+)
 _ITEM = re.compile(r"^(?:[一二三四五六七八九十]+、|[（(][一二三四五六七八九十]+[）)]|(?:事项|子项)[：:])")
+_NUMBER = re.compile(r"-?\d+(?:\.\d+)?%?")
 
 
 def normalize(text: str) -> str:
@@ -37,6 +41,15 @@ def unit(header: str) -> str:
 
 def _label(header: str) -> str:
     return re.sub(r"\s+", "", normalize(_UNIT.sub("", header))).casefold()
+
+
+def is_caption(text: str) -> bool:
+    return len(text) <= 120 and bool(_CAPTION.fullmatch(text.strip()))
+
+
+def continues_note(previous: str, following: str) -> bool:
+    return (not previous.endswith(("。", "！", "？", ".", "!", "?"))
+            and not any(pattern.match(following) for pattern in (FOOTNOTE, _CHAPTER, _ITEM, _PAGE, _CAPTION)))
 
 
 def expand(rows: list[list[tuple[str, int, int]]]) -> tuple[list[tuple[str, ...]], int]:
@@ -81,6 +94,19 @@ class _Table:
     notes: list[str] = field(default_factory=list)
     note_page: int | None = None
 
+    def matches_data(self, values: tuple[str, ...]) -> bool:
+        labels = {_label(h) for h in self.headers}
+        if any(_label(v) in labels or unit(v) for v in values):
+            return False
+        numeric = [i for i, v in enumerate(self.last_row) if _NUMBER.fullmatch(v)]
+        if numeric:
+            return all(_NUMBER.fullmatch(values[i]) for i in numeric)
+        return all(
+            value and _label(header) not in _label(value)
+            and abs(len(value) - len(sample)) < abs(len(value) - len(header))
+            for header, sample, value in zip(self.headers, self.last_row, values)
+        )
+
     def continuation(self, page: int | None, title: str, positions: tuple[float, ...],
                      headers: tuple[str, ...]) -> int | None:
         if not self.last_page or page != self.last_page + 1 or len(headers) != len(self.headers):
@@ -104,11 +130,8 @@ class _Table:
         if all(_label(a) == _label(b) and (not unit(b) or unit(a) == unit(b))
                for a, b in zip(self.headers, headers)):
             return 1
-        if marker and current[2] and name and self.last_row:
-            numeric = [i for i, value in enumerate(self.last_row) if re.fullmatch(r"-?\d+(\.\d+)?%?", value)]
-            if (numeric and all(re.fullmatch(r"-?\d+(\.\d+)?%?", headers[i]) for i in numeric)
-                    and not any(_label(a) == _label(b) for a, b in zip(self.headers, headers))):
-                return 0
+        if marker and current[2] and name and self.matches_data(headers):
+            return 0
         return None
 
 
@@ -173,8 +196,7 @@ class Layout:
         if not title and self.blocks:
             before = self.blocks[-1]
             pos = before.locator
-            if (before.kind == "text" and len(before.original_text) <= 120
-                    and _CAPTION.fullmatch(before.original_text.strip())
+            if (before.kind == "text" and is_caption(before.original_text)
                     and pos.page_number == at.page_number and pos.slide_number == at.slide_number
                     and pos.sheet_name == at.sheet_name):
                 title = before.original_text.strip()

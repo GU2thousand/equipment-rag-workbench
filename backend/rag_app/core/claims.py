@@ -4,6 +4,7 @@ import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import date
+from decimal import Decimal
 from itertools import pairwise
 
 from ..source_claims import figure_ids, normalized, numbers
@@ -18,9 +19,14 @@ _INSTRUCTION = re.compile(
     r"|ignore.{0,32}(?:instructions?|previous|prior)|system\s*(?:prompt|:)|\[[cC]\d+]",
     re.IGNORECASE,
 )
-_UNITS = aliases(UNITS) | {s: s for s in ("dB(A)", "dB(C)", "dB", "Ω", "自然日")}
+_UNITS = aliases(UNITS) | {s: s for s in ("dB(C)", "Ω", "自然日", "mV", "kV", "t", "K", "°F")}
+_UNITS.update({"℃": "°C", "吨": "t"})
 _UNIT = "|".join(map(re.escape, sorted(_UNITS, key=len, reverse=True)))
-_MEASURE = re.compile(rf"([+-]?\d+(?:\.\d+)?)\s*({_UNIT})(?![a-zA-Z])")
+_NUMBER = r"[+-]?\d+(?:\.\d+)?"
+_MEASURE = re.compile(rf"({_NUMBER})\s*({_UNIT})(?![a-zA-Z])")
+_QUANTITY = re.compile(
+    rf"({_NUMBER})\s*(?:({_UNIT})?\s*(至|到|~|—|-)\s*({_NUMBER})\s*)?({_UNIT})?"
+)
 _HEADER = re.compile(
     rf"(.+?)(?:[（(\[【]\s*({_UNIT})\s*[）)\]】]|(?:\s+|/)\s*({_UNIT}))$"
 )
@@ -41,12 +47,18 @@ _OPPOSING_COLUMNS = re.compile(r"(?:场景|情形|推荐|建议|正确).{0,28}(?
 _EXTENSION = re.compile(r"延保|延长(?:保修|质保)")
 _DENIED = re.compile(r"不(?!低于|少于|仅)|无权|禁止|未获|无法|排除|除外")
 _GRANTED = re.compile(r"可|允许|支持|适用|享受|享有|包含|符合|有权")
-_DIMENSIONS = {
-    "重量": {"kg", "g", "t", "吨"},
+EQUIPMENT_UNITS = {
+    "重量": {"kg", "g", "t"},
     "噪声": {"dB", "dB(A)", "dB(C)"},
     "额定功率": {"W", "kW", "mW", "MW"},
     "工作压力": {"Pa", "kPa", "MPa", "bar"},
     "额定电压": {"V", "mV", "kV"},
+    "工作温度": {"°C", "°F", "K"},
+}
+_PARAMETERS = {name: key for name, key in _TERMS["equipment"].items() if key in EQUIPMENT_UNITS}
+_PARAMETER = re.compile("|".join(map(re.escape, sorted(_PARAMETERS, key=len, reverse=True))))
+_PHYSICAL_UNITS = set().union(*EQUIPMENT_UNITS.values())
+_DIMENSIONS = EQUIPMENT_UNITS | {
     "办理时限": {"工作日", "自然日", "日", "天", "小时", "分钟", "个月", "月", "年"},
     "费用": {"元", "万元"},
 }
@@ -158,6 +170,25 @@ def _row_quote(chunk: Chunk) -> str:
     return ""
 
 
+def _quantity(text: str, header_unit: str = "") -> tuple[str, str] | None:
+    match = _QUANTITY.fullmatch(normalized(text).strip())
+    if not match:
+        return None
+    low, first_unit, separator, high, last_unit = match.groups()
+    unit = last_unit or header_unit
+    if not unit or any(_UNITS.get(u, u) != _UNITS.get(unit, unit) for u in (first_unit, header_unit) if u):
+        return None
+    if high and Decimal(low) > Decimal(high):
+        return None
+    return (low + separator + high if high else low), unit
+
+
+def measurement_key(value: str, unit: str) -> tuple[tuple[Decimal, ...], str]:
+    """Compare decimal endpoints while preserving unit scale and the printed precision in claims."""
+    match = _QUANTITY.fullmatch(value)
+    return tuple(Decimal(n) for n in (match[1], match[4]) if n), _UNITS.get(unit, unit)
+
+
 def _column(header: str, unit: str, cell: str) -> tuple[str, str, str] | None:
     printed_header = header
     header = re.split(r"\s+/\s+", header)[-1].strip()
@@ -169,14 +200,12 @@ def _column(header: str, unit: str, cell: str) -> tuple[str, str, str] | None:
         header, unit = match[1], printed
     if not header.strip() or not cell.strip() or cell.strip() in {"-", "—", "/", "待定"}:
         return None
-    measured = _MEASURE.fullmatch(normalized(cell))
-    if measured:
-        if unit and _UNITS.get(unit, unit) != _UNITS[measured[2]]:
-            return None
-        return header.strip(), measured[1], measured[2]
-    if unit and not match and unit not in printed_header:
+    measured = _quantity(cell, unit)
+    if unit and not match and unit not in printed_header and not _quantity(cell):
         return None
-    if unit and re.fullmatch(r"[+\-−±]?\d+(?:\.\d+)?(?:\s*(?:至|~|～|–|-)\s*-?\d+(?:\.\d+)?)?", cell) is None:
+    if measured:
+        return header.strip(), *measured
+    if unit:
         return None
     return header.strip(), cell, unit
 
@@ -203,7 +232,7 @@ def with_unit_headers(claims: list[Claim], sources: tuple[Origin, ...]) -> tuple
         if not candidates:
             continue
         for i, (label, value) in enumerate(zip(row.chunk.headers, row.chunk.cells, strict=True)):
-            if _MEASURE.fullmatch(normalized(value)):
+            if _quantity(value):
                 continue
             unit = row.chunk.units[i] if row.chunk.units else ""
             if _column(label, unit, value) != (claim.attribute, claim.value, claim.unit):
@@ -249,7 +278,8 @@ def _table(origin: Origin, plan: Plan) -> Iterator[Claim]:
         if column:
             attribute, value, unit = column
             field = _TERMS[plan.query.domain].get(attribute, attribute)
-            if field in _DIMENSIONS and numbers(value) and _UNITS.get(unit, unit) not in _DIMENSIONS[field]:
+            if (field in _DIMENSIONS and (plan.query.domain == "equipment" or numbers(value))
+                    and _UNITS.get(unit, unit) not in _DIMENSIONS[field]):
                 continue
             yield origin.claim(f"col{i}", quote, subject, attribute,
                                text=f"{chunk.cells[subject_index]}的{attribute}为{value}{unit}。",
@@ -306,7 +336,7 @@ def extension_allowed(text: str) -> bool | None:
     return None
 
 
-def _same_device(first: str, step: str) -> bool:
+def same_device(first: str, step: str) -> bool:
     models = set(_MODEL.findall(normalized(first).upper()))
     subjects = equipment_subjects(first)
     return (
@@ -321,7 +351,7 @@ def _sentences(text: str, continues: Callable[[str, str], bool] | None) -> Itera
     end = 0
     for sentence in _SENTENCE.finditer(text):
         if (continues and first and sentence.start() == end and text[end - 1] in "。！"
-                and continues(first[0], sentence[0].lstrip(" \t　")) and _same_device(first[0], sentence[0])):
+                and continues(first[0], sentence[0].lstrip(" \t　")) and same_device(first[0], sentence[0])):
             end = sentence.end()
             continue
         if first:
@@ -329,6 +359,26 @@ def _sentences(text: str, continues: Callable[[str, str], bool] | None) -> Itera
         first, end = sentence, sentence.end()
     if first:
         yield text[first.start():end]
+
+
+def _parameters(quote: str) -> list[tuple[str, str, str]]:
+    """Keep the full quote only if each physical property has its own value and compatible unit."""
+    if _OTHER_DEVICE.search(quote):
+        return []
+    result = []
+    for clause in re.split(r"[,;、。!]", normalized(quote)):
+        label = _PARAMETER.search(clause)
+        if not label:
+            if any(_UNITS[u] in _PHYSICAL_UNITS for _, u in _MEASURE.findall(clause)):
+                return []
+            continue
+        field = _PARAMETERS[label[0]]
+        text = re.sub(r"^\s*(?:为|是|:|约为|=)?\s*", "", clause[label.end():])
+        measured = _quantity(text)
+        if not measured or _UNITS[measured[1]] not in EQUIPMENT_UNITS[field]:
+            return []
+        result.append((field, *measured))
+    return result
 
 
 def facts(origin: Origin, plan: Plan, *, continues: Callable[[str, str], bool] | None = None) -> Iterator[Claim]:
@@ -363,23 +413,31 @@ def facts(origin: Origin, plan: Plan, *, continues: Callable[[str, str], bool] |
                 continue
             current = equipment_subjects(quote)
             context = current or context
+            if len(context) > 1 or (not context and len(targets) > 1):
+                continue
             if context.isdisjoint(targets) and (context or "起算点" not in attributes(quote, plan)):
                 continue
-            subject = "、".join(sorted(context or targets))
+            subject = next(iter(context or targets))
         year = re.match(r"^((?:19|20)\d{2})年(?!\d|[起前后至到以]|之[前后])", quote)
         if year and int(year[1]) != origin.day.year:
             continue
         if plan.models:
             matched = set(_MODEL.findall(normalized(quote).upper()))
-            if not matched or not matched.issubset(plan.models):
+            if len(matched) != 1 or not matched.issubset(plan.models):
                 continue
-            subject = "、".join(sorted(matched))
+            subject = next(iter(matched))
         rows = {_ROW_NAMES[name] for name in _ROW_NAMES if name in quote}
         if plan.entities.get("row") and rows.isdisjoint(plan.entities["row"]) and rows:
             continue
         if len(rows) == 1 and not plan.models:
             subject = next(iter(rows))
         fields = attributes(quote, plan)
+        if doc.domain == "equipment" and fields.intersection(EQUIPMENT_UNITS):
+            if not plan.required or EQUIPMENT_UNITS.keys() & plan.required:
+                for j, (field, value, unit) in enumerate(_parameters(quote)):
+                    yield origin.claim(f"s{i}-{j}", quote, subject, field, value=value, unit=unit)
+                continue
+            fields.difference_update(EQUIPMENT_UNITS)
         field = next((f for f in plan.required if f in fields), min(fields, default=""))
         measures = _MEASURE.findall(normalized(quote))
         value, unit = measures[0] if len(measures) == 1 else (quote, "")

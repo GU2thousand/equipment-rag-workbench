@@ -150,11 +150,15 @@ def order_hits(
         return hits, 0
     remaining = list(range(len(hits)))
     groups = [labels[hit.chunk.chunk_id] for hit in hits]
+    named = {i for i, hit in enumerate(hits) if hit.chunk.document.document_id in plan.sources}
+    if named and options.selection == "coverage":
+        named_facets = {facet for i in named for facet in groups[i]}
+        groups = [group if i in named else group - named_facets for i, group in enumerate(groups)]
     covered = set()
     chosen = []
     for _ in range(2):
         preferred = [
-            i for i in remaining if hits[i].chunk.document.document_id in plan.sources
+            i for i in remaining if i in named
             or (not plan.sources and any(f.kind == "model" for f in groups[i]))
         ]
         if not preferred:
@@ -194,6 +198,29 @@ def _reserve(
 
 def _parent_key(chunk: Chunk) -> tuple[Document, str | None, str | None]:
     return chunk.document, chunk.parent_id, chunk.locator.table_id
+
+
+def compact_table(members: tuple[Chunk, ...]) -> str | None:
+    """Print shared headers and notes once when the originals account for every child."""
+    headers = [c for c in members if _table_header(c)]
+    rows = [c for c in members if c.cells]
+    if len(headers) != 1 or not rows:
+        return None
+    header = headers[0]
+    if not header.parent_id or header.text != " | ".join(header.headers):
+        return None
+    for member in members:
+        if not member.original_text or _parent_key(member) != _parent_key(header):
+            return None
+        if not member.cells and member.text != member.original_text:
+            return None
+    notes = tuple(c.text for c in members if not c.headers and not c.cells)
+    for row in rows:
+        if (row.headers != header.headers or row.units != header.units or row.footnotes != notes
+                or len(row.cells) != len(header.headers) or row.original_text != " | ".join(row.cells)
+                or row.text != "\n".join((header.text, row.original_text, *notes))):
+            return None
+    return "\n".join((header.text, *(row.original_text for row in rows), *notes))
 
 
 def _expansions(chunk: Chunk, family: list[Chunk], options: Options) -> Iterator[tuple[Chunk, ...]]:
@@ -282,7 +309,9 @@ def select_context(
                 if options.selection == "coverage":
                     represented = covered.union(*(labels[c.chunk_id] for c in expansion))
                     room -= _reserve(ordered[i + 1:], limit - len(selected) - 1, labels, represented)
-                if len(parent) <= room:
+                if len(parent) > room:
+                    parent = compact_table(expansion)
+                if parent is not None and len(parent) <= room:
                     text, members = parent, expansion
                     break
         for member in members or (chunk,):

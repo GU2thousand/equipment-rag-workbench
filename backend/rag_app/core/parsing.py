@@ -15,9 +15,9 @@ from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
 
 from .models import Block, Document, Locator, Parsed
-from .tables import MAX_CELLS, MAX_CHARS, Layout, expand
+from .tables import FOOTNOTE, MAX_CELLS, MAX_CHARS, Layout, continues_note, expand
 
-PARSER_VERSION = "native-v3"
+PARSER_VERSION = "native-v4"
 MAX_BYTES = 16 * 1024 * 1024
 MIN_CONFIDENCE = 0.8
 
@@ -103,6 +103,13 @@ def _pdf_grid(layout: Layout, table, at: Locator, page_width: float) -> None:
     layout.table(grid, at, positions=tuple(x / page_width for x in xs), depth=depth)
 
 
+def _wrapped_line(line: dict, following) -> bool:
+    height = line["bottom"] - line["top"]
+    return (isinstance(following, dict) and following["top"] - line["bottom"] <= height
+            and abs(following["x0"] - line["x0"]) <= 4 * height
+            and continues_note(line["text"], following["text"]))
+
+
 def _pdf(layout: Layout, data: bytes, provider: VisionProvider | None, retries: int) -> bool:
     scanned = False
     with pdfplumber.open(BytesIO(data)) as pdf:
@@ -124,12 +131,22 @@ def _pdf(layout: Layout, data: bytes, provider: VisionProvider | None, retries: 
                 x = (line["x0"] + line["x1"]) / 2
                 y = (line["top"] + line["bottom"]) / 2
                 if not any(x0 <= x <= x1 and y0 <= y <= y1 for x0, y0, x1, y1 in (t.bbox for t in tables)):
-                    flow.append((line["top"], line["text"]))
-            for _, part in sorted(flow, key=lambda entry: entry[0]):
-                if isinstance(part, str):
-                    layout.text(part, at)
-                else:
+                    flow.append((line["top"], line))
+            flow.sort(key=lambda entry: entry[0])
+            i = 0
+            while i < len(flow):
+                _, part = flow[i]
+                i += 1
+                if not isinstance(part, dict):
                     _pdf_grid(layout, part, at, page.width)
+                    continue
+                lines = [part["text"]]
+                if FOOTNOTE.match(lines[0]):
+                    while i < len(flow) and _wrapped_line(part, flow[i][1]):
+                        _, part = flow[i]
+                        lines.append(part["text"])
+                        i += 1
+                layout.text("\n".join(lines), at)
             page.close()
     return scanned
 
@@ -156,6 +173,8 @@ def _html(layout: Layout, data: bytes) -> None:
                              for c in cells])
             grid, inferred = expand(rows)
             layout.table(grid, at, title=node.xpath("string(./caption)").strip(), depth=depth or inferred)
+            if node.tail:
+                layout.text(node.tail.strip(), at)
         elif not any(child.tag in tags for child in node.iterdescendants()):
             layout.text(node.text_content().strip(), at, level=int(node.tag[1]) if node.tag.startswith("h") else None)
     if not layout.blocks:

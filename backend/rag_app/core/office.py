@@ -14,7 +14,15 @@ from pptx.enum.shapes import MSO_SHAPE_TYPE
 
 from ..source_audit import word_blocks
 from .models import Locator
-from .tables import FOOTNOTE, MAX_CELLS, MAX_CHARS, MAX_COLUMNS, Layout, expand
+from .tables import (
+    FOOTNOTE,
+    MAX_CELLS,
+    MAX_CHARS,
+    MAX_COLUMNS,
+    Layout,
+    expand,
+    is_caption,
+)
 
 _MAIN = {"word/document.xml": "docx", "ppt/presentation.xml": "pptx", "xl/workbook.xml": "xlsx"}
 
@@ -114,11 +122,10 @@ def _records(layout: Layout, records: list[tuple[Locator, tuple[str, ...]]], *,
 
     trailer = False
     for at, values in records:
-        if values and values[0] and not any(values[1:]):
-            trailer = trailer or bool(FOOTNOTE.match(values[0]))
-        else:
-            trailer = False
-        single = trailer or at.row in labels or (len(values) == 1 and not rows)
+        first_only = bool(values and values[0] and not any(values[1:]))
+        trailer = first_only and (trailer or bool(FOOTNOTE.match(values[0])))
+        caption = first_only and not rows and at.sheet_name and is_caption(values[0])
+        single = trailer or at.row in labels or caption or (len(values) == 1 and not rows)
         if single or not any(values):
             flush()
             if any(values):
