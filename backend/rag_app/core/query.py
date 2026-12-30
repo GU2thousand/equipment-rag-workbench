@@ -12,6 +12,7 @@ from .dictionaries import (
     ATTRIBUTES,
     CIVIC_COMPLETION,
     CIVIC_REWRITES,
+    CIVIC_TOPICS,
     EQUIPMENT_ACTIONS,
     EQUIPMENT_WARNINGS,
     OBJECTS,
@@ -39,11 +40,10 @@ _NUMBER_LEAD = re.compile(
     r"(?:依据|根据|依照|按照|参照|参考|文号|文件|政策|关于|比较|对比|对照|查阅|查询|解读|"
     r"按|据|问|查|看|见|从|在|与|和|或|及|跟|为|是)$"
 )
-_WORDS = {
-    domain: aliases(terms) | _UNIT | (aliases(OBJECTS) | aliases(ROWS) if domain == "civic" else
-                                    {t: t for t in (*EQUIPMENT_ACTIONS, *EQUIPMENT_WARNINGS)})
-    for domain, terms in ATTRIBUTES.items()
-}
+_TOPICS = aliases(CIVIC_TOPICS)
+_WORDS = {domain: aliases(terms) | _UNIT for domain, terms in ATTRIBUTES.items()}
+_WORDS["civic"].update(aliases(OBJECTS) | aliases(ROWS) | _TOPICS)
+_WORDS["equipment"].update({t: t for t in (*EQUIPMENT_ACTIONS, *EQUIPMENT_WARNINGS)})
 _LEXEME = {
     domain: re.compile(
         (_pattern(k for k in words if " " in k) or "(?!)")
@@ -567,6 +567,7 @@ _PROTECTED_WORDS = {
     }
     for domain, terms in ATTRIBUTES.items()
 }
+_PROTECTED_WORDS["civic"].update(_TOPICS)
 _PROTECTED = {
     domain: re.compile(
         rf"{_UNIT_SYMBOL}|[+\-]?\d+(?:\.\d+)?|[≥≤=<>%≠≈]|不?(?:[大小高低多少等]于|超过)|至少|至多|最多|最少|"

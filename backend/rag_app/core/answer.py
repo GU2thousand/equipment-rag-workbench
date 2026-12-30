@@ -22,7 +22,7 @@ from .claims import (
     supported,
     with_unit_headers,
 )
-from .dictionaries import ATTRIBUTES, OBJECTS, ROWS, aliases
+from .dictionaries import ATTRIBUTES, CIVIC_TOPICS, OBJECTS, ROWS, aliases
 from .eligibility import valid_on
 from .models import Answer, Chunk, Claim, Document, Evidence, Options, Plan
 from .provider import StreamAdapter
@@ -75,6 +75,7 @@ _CIVIC_REQUEST = re.compile(
     r"工作日|提交|指南|当前|现在|现行|有效|依据|根据|首次|材料|例外|情况|脚注|第\d+[页张]"
 )
 _BIGRAM = re.compile(r"(?=([\u3400-\u9fff]{2}))")
+_TOPICS = aliases(CIVIC_TOPICS)
 _ILLUSTRATION = re.compile(
     r"例如|举例|案例|示例|工单(?:号|编号)?\s*[:：]?\s*[A-Za-z0-9]"
     r"|(?:19|20)\d{2}[-./年]\d{1,2}[-./月]\d{1,2}(?!\d|日?(?:前|后|至|起|施行|生效))"
@@ -195,12 +196,15 @@ def _specific_matches(candidates: list[Claim], plan: Plan) -> set[str]:
         terms = set(_BIGRAM.findall(question))
         terms.difference_update({"如何", "哪些", "是否", "什么", "申请", "办理", "有关", "需要", "规定", "可以", "多少"})
         return {c.claim_id for c in candidates if any(term in c.text for term in terms)}
+    topics = {term for phrase, term in _TOPICS.items() if phrase in question}
     terms = set(_BIGRAM.findall(_CIVIC_REQUEST.sub(" ", question)))
     matches = {}
     best = {}
     for claim in candidates:
         content = claim.value if claim.support == "table" else claim.original_quote
-        score = len(terms.intersection(_BIGRAM.findall(_CIVIC_REQUEST.sub(" ", content))))
+        if topics and not topics.issubset(term for phrase, term in _TOPICS.items() if phrase in content):
+            continue
+        score = len(topics) + len(terms.intersection(_BIGRAM.findall(_CIVIC_REQUEST.sub(" ", content))))
         if score:
             key = claim.document_id, claim.effective_date
             matches[claim.claim_id] = key, score
