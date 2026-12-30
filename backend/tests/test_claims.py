@@ -176,3 +176,71 @@ def test_separate_parent_note_requires_exact_date_channel_and_own_location():
     assert answer(context=(alone,)).status == "refused"
     changed = result.model_copy(update={"answer": result.answer.replace("线上渠道", "窗口渠道")})
     assert verify_answer(changed, PLAN, (combined,), (DOC,), today=TODAY).status == "refused"
+
+
+def physical_member(key, text, page, **kwargs):
+    return Chunk(chunk_id=key, block_id=key, parent_id="grid", text=text, original_text=text, document=DOC,
+                 locator=Locator(page_number=page, table_id="t", page_range=(1, 2)), **kwargs)
+
+
+def table_context(*members):
+    return (Evidence(citation_id="c3", chunk=members[0], members=members,
+                     text="\n".join(chunk.text for chunk in members)),)
+
+
+def test_a_continued_row_binds_its_unit_to_the_real_header_and_note_to_its_own_page():
+    header = physical_member("header", " | ".join(TARGET.headers), 1, headers=TARGET.headers, units=TARGET.units)
+    note = physical_member("note", NOTE, 1)
+    for order in ((note, header, TARGET), (TARGET, header, note)):
+        context = table_context(*order)
+        result = answer(context=context)
+        assert result.verified
+        origins = {claim.chunk_id: claim for claim in result.claims}
+        assert set(origins) == {"header", "target", "note"}
+        assert origins["header"].locator == header.locator and origins["header"].unit == "工作日"
+        assert origins["header"].original_quote == header.original_text
+        assert origins["note"].locator == note.locator and origins["note"].original_quote == NOTE
+        assert result.answer.count(NOTE) == 1
+        rebound = tuple(c for c in result.claims if c.chunk_id != "header")
+        tampered = result.model_copy(update={
+            "claims": rebound, "answer": "\n".join(f"{c.text} [{c.citation_id}]" for c in rebound),
+        })
+        assert verify_answer(tampered, PLAN, context, (DOC,), today=TODAY).status == "refused"
+
+
+def test_foreign_or_out_of_scope_header_cannot_supply_a_physical_unit_citation():
+    header = physical_member("header", " | ".join(TARGET.headers), 1, headers=TARGET.headers, units=TARGET.units)
+    foreign = header.model_copy(update={"locator": header.locator.model_copy(update={"table_id": "other"})})
+    result = answer(context=table_context(TARGET, foreign))
+    assert result.verified and all(c.chunk_id == "target" for c in result.claims)
+    pinned = PLAN.model_copy(update={"query": PLAN.query.model_copy(update={"page_number": 2})})
+    result = answer(pinned, table_context(TARGET, header))
+    assert result.verified and all(c.locator.page_number == 2 for c in result.claims)
+
+
+def test_mismatched_physical_header_or_source_row_blocks_the_projection():
+    header = physical_member("header", "事项 | 办理时限（自然日） | 申请材料", 1,
+                             headers=TARGET.headers, units=TARGET.units)
+    assert answer(context=table_context(TARGET, header)).status == "refused"
+    altered = TARGET.model_copy(update={"original_text": "首次申请 | 60 | 绿化图"})
+    assert answer(context=table_context(altered)).status == "refused"
+    bare = TARGET.model_copy(update={
+        "headers": ("事项", "办理时限", "申请材料"), "text": TARGET.text.replace("（工作日）", ""),
+    })
+    assert answer(context=table_context(bare)).status == "refused"
+
+
+@pytest.mark.parametrize("field", ["page_number", "slide_number"])
+def test_location_for_an_exception_does_not_change_the_original_row_location(field):
+    initial = TARGET.model_copy(update={"locator": Locator(table_id="t", **{field: 1})})
+    note = physical_member("note", NOTE, 2).model_copy(update={"locator": Locator(table_id="t", **{field: 2})})
+    plan = PLAN.model_copy(update={
+        "entities": {**PLAN.entities, "exception_" + field: ("2",)}, "required": ("办理时限", "例外"),
+    })
+    result = answer(plan, table_context(initial, note))
+    assert result.verified and {c.chunk_id for c in result.claims} == {"target", "note"}
+    assert answer(plan, table_context(initial)).reason_code == "UNCOVERED"
+    misplaced = note.model_copy(update={"locator": initial.locator})
+    assert answer(plan, table_context(initial, misplaced)).reason_code == "UNCOVERED"
+    second = initial.model_copy(update={"locator": note.locator})
+    assert answer(plan, table_context(second)).reason_code == "UNCOVERED"

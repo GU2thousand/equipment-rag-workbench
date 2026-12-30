@@ -127,6 +127,33 @@ def test_selected_row_wins_even_if_the_same_headers_appear_above_it():
     assert ids(context) == ["change"]
 
 
+@pytest.mark.parametrize(("field", "targets"), [
+    ("region", ("河东区", "河西区")),
+    ("applicable_object", ("企业", "个人")),
+    ("service_item", ("借阅证", "停车证")),
+])
+def test_coverage_protects_each_requested_scope_after_reranking(field, targets):
+    query = Query(question=f"{'和'.join(targets)}的申请材料分别有哪些？")
+    request = Plan(query=query, normalized=query.question, variants=(query.question,),
+                   required=("申请材料",), entities={field: targets})
+
+    def evidence(i, key, text, score):
+        doc = Document(
+            document_id=f"policy{i}", document_family_id=f"policy{i}", document_version="1",
+            source_hash="d" * 64, title="指南", document_number=f"册{i}", **{field: targets[i]},
+        )
+        return Hit(chunk=Chunk(document=doc, chunk_id=key, block_id=key, text=text), score=1, rerank_score=score)
+
+    ranked = (evidence(0, "r0", "申请材料为蓝表", .93), evidence(1, "r1", "申请材料为绿表", .22),
+              evidence(0, "title", "指南", .1))
+    options = Options(rerank=True, max_chars=sum(len(h.chunk.text) for h in ranked[:2]))
+    context, _ = select_context(ranked, request, options)
+    assert ids(context) == ["r0", "r1"]
+    strict, excluded = select_context(ranked, request, options.model_copy(update={"threshold": .3}))
+    assert ids(strict) == ["r0"]
+    assert {"chunk_id": "r1", "reason": "below_threshold"} in excluded
+
+
 def test_dynamic_cutoff_follows_the_score_gap_but_required_evidence_can_survive_it():
     hits = tuple(
         hit(str(i), text).model_copy(update={"rerank_score": score})
@@ -163,6 +190,47 @@ def test_footnote_reference_does_not_rebind_a_model_column():
     context, excluded = select_context((wrong, target), request, Options(), chunks=(wrong.chunk, target.chunk))
     assert ids(context) == ["base"] and context[0].text == target.chunk.text
     assert excluded == [{"chunk_id": "other", "reason": "model_mismatch"}]
+
+
+def test_fixed_parent_always_contains_the_ranked_child_even_with_a_different_model():
+    hits = tuple(
+        hit(f"k{i}", f"型号 | 电压(V)\n{model} | {i}", headers=("型号", "电压(V)"),
+            cells=(model, str(i)), parent_id="specs")
+        for i, model in enumerate(("M9-Pro", "M9", "M9"), 1)
+    )
+    context, excluded = select_context(
+        hits, plan(models=("M9",)), Options(selection="fixed"), chunks=tuple(h.chunk for h in hits),
+    )
+    assert all(e.chunk.text in e.text and (not e.members or e.chunk in e.members) for e in context)
+    assert ids(context) == ["k1", "k2"]
+    assert context[0].text == hits[0].chunk.text
+    assert context[1].text == "\n".join(h.chunk.text for h in hits[1:])
+    assert excluded == [{"chunk_id": "k3", "reason": "duplicate_parent"}]
+
+
+def test_cross_page_table_header_and_original_note_stay_with_their_row_within_budget():
+    headers = ("型号", "电压(V)", "兼容M9-Pro")
+    first = Locator(table_id="spec", page_range=(1, 2), page_number=1)
+    second = first.model_copy(update={"page_number": 2})
+    heading = " | ".join(headers)
+    note = "注：以铭牌为准。"
+    header = hit("header", heading, parent_id="p", locator=first, headers=headers)
+    target = hit("target", f"{heading}\nM9 | 12 | 否\n{note}", parent_id="p", locator=second,
+                 headers=headers, cells=("M9", "12", "否"), footnotes=(note,))
+    foot = hit("note", note, parent_id="p", locator=second)
+    other = hit("other", "无关表格的注释", parent_id="p", locator=first.model_copy(update={"table_id": "other"}))
+    extra = hit("extra", f"{heading}\nM9 | 24 | 是", parent_id="p", locator=first,
+                headers=headers, cells=("M9", "24", "是"))
+    chunks = tuple(h.chunk for h in (header, extra, target, foot, other))
+    request = plan(models=("M9",), required=("额定电压",))
+    expected = f"{heading}\n{target.chunk.text}\n{note}"
+    options = Options(max_chars=len(expected))
+    context, _ = select_context((target,), request, options, chunks=chunks)
+    assert context[0].text == expected
+    assert [c.chunk_id for c in context[0].members] == ["header", "target", "note"]
+    pinned = request.model_copy(update={"query": request.query.model_copy(update={"page_number": 2})})
+    filtered, _ = select_context((target,), pinned, Options(), chunks=chunks)
+    assert [c.chunk_id for c in filtered[0].members] == ["target", "note"]
 
 
 @pytest.mark.parametrize(("intent", "title", "rule"), [

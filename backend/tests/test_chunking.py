@@ -2,8 +2,9 @@ from hashlib import sha256
 
 import pytest
 from rag_app.core.chunking import chunks
-from rag_app.core.models import Document
+from rag_app.core.models import Document, Locator, Parsed
 from rag_app.core.parsing import parse_document
+from rag_app.core.tables import Layout
 
 
 def parsed(text, ext="txt", **updates):
@@ -136,3 +137,87 @@ def test_row_strategy_retains_exact_note_origin_without_copying_parent():
     assert note.original_text == "注：不含税费。" and note.locator.row == 4
     assert all(c.parent_id is None and not c.parent_text for c in result)
     assert all(c.locator.table_id == note.locator.table_id for c in result)
+
+
+def parsed_layout(layout):
+    blocks = layout.finish()
+    source = "\n".join(b.original_text for b in blocks)
+    return Parsed(document=parsed(source, title="轮值表", service_item="值班").document, blocks=blocks)
+
+
+def continued_table(repeat):
+    layout = Layout()
+    layout.table([("部门", "值班时长（天）"), ("分厂", "4")], Locator(page_number=4),
+                 title="表8 轮值", positions=(0.1, 0.5))
+    rows = [("车队", "9"), ("仓库", "6")]
+    if repeat:
+        rows.insert(0, ("部门", "值班时长"))
+    layout.table(rows, Locator(page_number=5), title="表8 轮值（续）", positions=(0.1, 0.5))
+    layout.text("注：节假日另计。", Locator(page_number=5))
+    return parsed_layout(layout)
+
+
+@pytest.mark.parametrize("strategy", ["parent", "title", "summary", "questions"])
+@pytest.mark.parametrize("repeat", [True, False])
+def test_cross_page_parents_cite_the_physical_header_once_per_split(strategy, repeat):
+    source = continued_table(repeat)
+    original = source.blocks[0]
+    result = chunks(source, strategy, parent_limit=38)
+    rows = [c for c in result if c.cells]
+    assert [c.cells for c in rows] == [("分厂", "4"), ("车队", "9"), ("仓库", "6")]
+    assert len({row.parent_id for row in rows}) > 1
+    assert len({c.chunk_id for c in result}) == len(result)
+    for row in rows:
+        family = [c for c in result if c.parent_id == row.parent_id]
+        header, = [c for c in family if c.headers and not c.cells]
+        assert header.document == row.document == source.document
+        assert header.block_id == original.block_id and header.locator == original.locator
+        assert header.locator.page_number == 4
+        assert header.locator.page_range == row.locator.page_range == (4, 5)
+        assert header.locator.table_id == row.locator.table_id
+        assert header.headers == row.headers == ("部门", "值班时长（天）")
+        assert header.units == row.units == ("", "天")
+        assert header.text == header.original_text == original.original_text == "部门 | 值班时长（天）"
+        assert header.parent_text == row.parent_text and len(row.parent_text) <= 38
+        assert row.parent_text.count(header.text) == 1
+        note, = [c for c in family if not c.headers]
+        assert note.locator.page_number == 5 and note.text == "注：节假日另计。"
+
+
+def test_cross_page_row_and_window_keep_their_own_header_behavior():
+    source = continued_table(True)
+    raw = chunks(source, "window")
+    assert [c.text for c in raw] == [b.original_text for b in source.blocks]
+    assert all(not c.parent_id and not c.headers and not c.locator.page_range for c in raw)
+    rows = chunks(source, "row")
+    assert [c.original_text for c in rows] == [b.original_text for b in source.blocks if b.kind != "table_header"]
+    assert all(not c.parent_id and not c.parent_text for c in rows)
+
+
+def test_cross_page_multilevel_headers_keep_physical_lines_and_expanded_labels():
+    layout = Layout()
+    layout.table([("部门", "轮值", "轮值"), ("部门", "日间（天）", "夜间（天）"), ("水厂", "8", "4")],
+                 Locator(page_number=1), title="表6 排班", positions=(0.1, 0.4, 0.7), depth=2)
+    layout.table([("仓库", "6", "3")], Locator(page_number=2),
+                 title="表6 排班（续）", positions=(0.1, 0.4, 0.7))
+    source = parsed_layout(layout)
+    result = chunks(source)
+    target, = [c for c in result if c.cells == ("仓库", "6", "3")]
+    assert target.headers == ("部门", "轮值 / 日间（天）", "轮值 / 夜间（天）")
+    headers = [c for c in result if c.headers and not c.cells]
+    assert [h.text for h in headers] == ["部门 | 轮值 | 轮值", "部门 | 日间（天） | 夜间（天）"]
+    for header, original in zip(headers, source.blocks[:2], strict=True):
+        assert header.locator == original.locator and header.parent_id == target.parent_id
+        assert header.headers == target.headers and header.units == target.units == ("", "天", "天")
+        assert header.text == header.original_text and target.parent_text.count(header.text) == 1
+
+
+def test_single_page_header_without_rows_does_not_split_prose():
+    layout = Layout()
+    page = Locator(page_number=1)
+    layout.text("每月轮值。", page)
+    layout.table([("部门", "值班时长（天）")], page)
+    layout.text("另行通知。", page)
+    first, last = chunks(parsed_layout(layout))
+    assert first.parent_id == last.parent_id
+    assert first.parent_text == "每月轮值。\n另行通知。"

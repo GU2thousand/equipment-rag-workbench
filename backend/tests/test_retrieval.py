@@ -17,6 +17,7 @@ from rag_app.core.models import (
     Principal,
     Query,
 )
+from rag_app.core.pipeline import Workbench
 from rag_app.core.query import understand
 from rag_app.core.retrieval import SearchIndex
 from rag_app.core.vectors import LocalEmbedder, LocalVectorStore, unit_vectors
@@ -110,6 +111,93 @@ def test_each_variant_can_contribute_to_final_evidence():
     assert {h.chunk.chunk_id for h in result.candidates} == {"field", "food"}
     assert [v["bm25"][0]["chunk_id"] for v in result.trace["variants"]] == ["field", "food"]
     assert result.trace["dense"] == []
+
+
+def test_compared_district_rows_outside_global_top_k_reach_the_actual_answer():
+    sources = []
+    for key, district, form in (("east", "河东区", "蓝表"), ("west", "河西区", "绿表")):
+        doc = document(key, region=district, service_item="阅览室预约", effective_from=date(2025, 1, 1))
+        blocks = []
+        for i in range(4 if key == "east" else 1):
+            values = ("首次申请", form) if i == 0 else ("信息变更", f"河东区阅览室预约首次申请材料复印件{i}")
+            blocks.append(Block(
+                block_id=f"r{i}", kind="table_row", original_text=" | ".join(values),
+                headers=("项目", "申请材料"), cells=values,
+                locator=Locator(table_id="guidance", row=i + 2),
+            ))
+        sources.append(Parsed(document=doc, blocks=tuple(blocks)))
+    options = Options(strategy="row", mode="bm25", top_k=2, final_k=2, rerank=True)
+    result = Workbench(tuple(sources), options=options, today=date(2026, 2, 1)).ask(
+        Query(question="河东区和河西区的阅览室预约，首次申请材料分别是什么？"),
+    )
+    assert result.plan.entities["region"] == ("河东区", "河西区")
+    trace = result.retrieval.trace
+    assert {row["document_id"] for row in trace["bm25"]} == {"east"}
+    assert {row["document_id"] for row in trace["fused"]} == {"east", "west"}
+    assert {e.chunk.cells for e in result.retrieval.context} == {("首次申请", "蓝表"), ("首次申请", "绿表")}
+    assert result.answer.verified
+    assert {(c.document_id, c.value) for c in result.answer.claims} == {("east", "蓝表"), ("west", "绿表")}
+
+
+@pytest.mark.parametrize("location", ["page_number", "slide_number"])
+def test_exception_location_recovers_the_original_note_independently_of_the_requested_row(location):
+    plan = request("首次申请的受理条件和例外情形分别是什么？").model_copy(update={
+        "required": ("受理条件", "例外"),
+        "entities": {"row": ("首次申请",), "exception_" + location: ("2",)},
+    })
+    first = Locator(table_id="t", **{location: 1})
+    second = Locator(table_id="t", **{location: 2})
+    note = "注：仅限本馆读者。"
+    row = chunk(
+        "row", f"项目 | 受理条件\n首次申请 | 持证\n{note}", locator=first,
+        headers=("项目", "受理条件"), cells=("首次申请", "持证"), footnotes=(note,),
+    )
+    distractor = chunk("other", "注：例外情形仅适用于借阅记录。", locator=first)
+    source = chunk("note", note, locator=second)
+    options = Options(strategy="row", mode="bm25", top_k=2, final_k=2)
+    result = SearchIndex((distractor, row, source)).search(plan, (document(),), options)
+    assert {r["chunk_id"] for r in result.trace["bm25"]} == {"row", "other"}
+    assert {e.chunk.chunk_id for e in result.context} == {"row", "note"}
+
+
+def test_condition_question_keeps_a_physical_exception_after_a_high_scoring_title():
+    plan = request("预约阅览室能否带入饮料？").model_copy(update={"intents": ("condition",)})
+    rows = (
+        chunk("title", "预约阅览室"), chunk("note", "注：馆内不得携带饮料。", locator=Locator(table_id="t")),
+        chunk("intro", "场地介绍"),
+    )
+    options = Options(rerank=True, mode="dense", final_k=1)
+    result = SearchIndex(rows).search(plan, (document(),), options)
+    assert result.trace["reranked"][0]["chunk_id"] == "title"
+    assert [e.chunk.chunk_id for e in result.context] == ["note"]
+
+
+def test_a_second_copy_from_the_same_district_cannot_consume_the_other_districts_slot():
+    docs = (document("blue", region="河东区"), document("copy", region="河东区"),
+            document("green", region="河西区"))
+    rows = tuple(chunk(f"r{i}", "申请材料为蓝表" if i < 2 else "申请材料为绿表", doc)
+                 for i, doc in enumerate(docs))
+    plan = request("河东区和河西区申请材料有何区别？").model_copy(update={
+        "required": ("申请材料",), "entities": {"region": ("河东区", "河西区")},
+    })
+    result = SearchIndex(rows).search(plan, docs, Options(mode="bm25", top_k=2, final_k=2))
+    assert [h["chunk_id"] for h in result.trace["bm25"]] == ["r0", "r1"]
+    assert {e.chunk.document.region for e in result.context} == {"河东区", "河西区"}
+
+
+def test_compared_subsidy_rules_outrank_section_titles_in_both_districts():
+    docs = (document("east", region="河东区"), document("west", region="河西区"))
+    rows = tuple(
+        c for i, doc in enumerate(docs)
+        for c in (chunk(f"title{i}", f"{doc.region}补贴比例与上限", doc),
+                  chunk(f"rule{i}", f"补贴按核定费用的{20 + i}%计算，最高{500 + i}元。", doc))
+    )
+    plan = request("河东区和河西区的补贴比例与上限各是多少？").model_copy(update={
+        "required": ("补贴",), "entities": {"region": ("河东区", "河西区")}, "intents": ("compare",),
+    })
+    result = SearchIndex(rows).search(plan, docs, Options(mode="bm25", top_k=2, final_k=2, rerank=True))
+    assert {r["chunk_id"] for r in result.trace["bm25"]} == {"title0", "title1"}
+    assert {e.chunk.chunk_id for e in result.context} == {"rule0", "rule1"}
 
 
 @pytest.mark.parametrize("source", ["《清障操作指南》", "排障手册", "G77"])

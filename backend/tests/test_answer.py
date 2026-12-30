@@ -396,3 +396,65 @@ def test_explicit_exclusion_never_becomes_an_unconditional_payment():
     result = ask(request, item, evidence(COST_RULE, key="c2"))
     assert result.status == "refused" and not result.calculations
     assert "90.00" not in result.answer
+
+
+@pytest.mark.parametrize("entities", [{}, {"row": ("首次申请",)}])
+def test_a_shared_word_or_named_row_does_not_answer_an_unrelated_question(entities):
+    request = plan("共享工坊首次申请由哪位工作人员审核？", required=(), entities=entities)
+    table = evidence("事项 | 办理时限（工作日）\n首次申请 | 5", key="c2",
+                     headers=("事项", "办理时限（工作日）"), cells=("首次申请", "5"))
+    result = ask(request, evidence(), table)
+    assert result.reason_code == "UNCOVERED" and not result.claims
+    reviewer = evidence("首次申请的审核工作人员为林舟。", key="c3")
+    found = ask(request, evidence(), table, reviewer)
+    assert found.verified and found.citations == ("c3",) and "林舟" in found.answer
+
+
+def test_unknown_attribute_matches_printed_cell_content_without_borrowing_other_columns():
+    request = plan("首次申请时工位净宽要达到多少米？", required=(), entities={"row": ("首次申请",)})
+    table = evidence("项目 | 受理条件 | 申请材料\n首次申请 | 工位净宽不小于3米 | 工位分布图",
+                     headers=("项目", "受理条件", "申请材料"), cells=("首次申请", "工位净宽不小于3米", "工位分布图"))
+    result = ask(request, table)
+    assert result.verified and "不小于3米" in result.answer and "分布图" not in result.answer
+
+
+def test_civic_headings_and_row_names_are_not_the_requested_rule():
+    service = "社区维修补贴"
+    guide = CURRENT.model_copy(update={"service_item": service, "title": service + "办理指南"})
+    request = plan(query=Query(question=f"{service}的补贴怎么算？", service_item=service), required=("补贴",))
+    heading = evidence(guide.title, guide)
+    label = evidence("补贴", guide, "c2")
+    assert ask(request, heading, label).reason_code == "UNCOVERED"
+    assert ask(request, heading, label, evidence(COST_RULE, guide, "c3")).citations == ("c3",)
+    request = plan("补交材料要准备什么？", entities={"row": ("补交材料",)}, required=("申请材料",))
+    instruction = evidence("补交材料时请写清受理编号。")
+    assert ask(request, instruction).reason_code == "UNCOVERED"
+    assert ask(request, instruction, evidence("补交材料须提交核对单。", key="c2")).citations == ("c2",)
+
+
+def test_specific_exception_requires_the_activity_in_the_evidence():
+    request = plan("开放式展台能否受理？", required=("例外",), intents=("condition",))
+    unrelated = evidence("注：外卖摊位不予受理。")
+    assert ask(request, unrelated).reason_code == "UNCOVERED"
+    matching = evidence("注：开放式展台不予受理。", key="c2")
+    assert ask(request, unrelated, matching).citations == ("c2",)
+    general = plan("哪些情况不予受理？", required=("例外",), intents=("condition",))
+    assert ask(general, unrelated, matching).verified
+
+
+@pytest.mark.parametrize("dimension", ["region", "applicable_object", "service_item"])
+def test_every_requested_scope_must_supply_each_field(dimension):
+    left, right = {
+        "region": ("晴湖区", "星河区"),
+        "applicable_object": ("企业", "个人"),
+        "service_item": ("工位登记", "展台登记"),
+    }[dimension]
+    first = CURRENT.model_copy(update={dimension: left})
+    second = CURRENT.model_copy(update={dimension: right, "document_id": "other", "document_family_id": "other"})
+    request = plan(f"{left}和{right}分别需要哪些申请材料，办理时限是多少？",
+                   required=("申请材料", "办理时限"), entities={dimension: (left, right)})
+    partial = evidence("申请材料为场地证明。", first), evidence(CURRENT_TEXT, second, "c2")
+    assert ask(request, *partial).reason_code == "UNCOVERED"
+    result = ask(request, *partial, evidence(OLD_TEXT, first, "c3"), evidence("申请材料为展位单。", second, "c4"))
+    assert result.verified and f"{left}，申请材料为场地证明。" in result.answer
+    assert f"{right}，申请材料为展位单。" in result.answer and f"{right}，{CURRENT_TEXT}" in result.answer

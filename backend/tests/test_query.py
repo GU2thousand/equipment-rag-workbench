@@ -499,3 +499,156 @@ def test_rewrite_cannot_change_selection_date_role_or_negation_scope(before, aft
     original = "云溪区屋顶绿化" + before
     plan = ask(original, roof_policies, rewriter=lambda q: q.replace(before, after))
     assert plan.variants == (original,) and plan.rewrite_reason == "protected_change"
+
+
+def test_shared_nickname_is_a_service_but_a_document_alias_still_pins_the_source():
+    north = civic(aliases=("遮阳报备", "溪北棚备细则"))
+    south = civic("south", region="溪南区", document_family_id="other", aliases=("遮阳报备", "溪南棚备细则"),
+                  title="溪南区雨棚备案指南", document_number="岚建〔2023〕13号")
+    for docs in ((north, south), (south, north)):
+        plan = ask("溪南个人想做遮阳报备，申请材料有哪些？", docs)
+        assert plan.query.service_item == "雨棚备案" and plan.query.region == "溪南区"
+        assert not plan.sources and "document_name" not in plan.entities and not plan.clarify
+        assert "雨棚备案" in plan.variants[1]
+        assert ask("个人遮阳报备材料", docs).clarify == "MISSING_REGION"
+        assert ask("溪南棚备细则个人要交什么？", docs).sources == ("south",)
+        assert ask("按《不存在的遮阳报备》，溪南个人申请材料？", docs).entities["unmatched_source"]
+
+
+def test_ambiguous_service_alias_cannot_select_the_last_catalog_entry():
+    first = civic(aliases=("雨备",))
+    second = civic("other", service_item="雨水备案", document_family_id="rain", aliases=("雨备",))
+    for docs in ((first, second), (second, first)):
+        assert ask("溪北个人雨备怎么申请？", docs).clarify == "AMBIGUOUS_SOURCE"
+
+
+def test_service_terms_are_not_applicants_or_requested_fields():
+    doc = civic(service_item="家庭遮阳补贴", aliases=("遮阳补贴",))
+    plan = ask("溪北个人申请家庭遮阳补贴，信息变更要提交什么？", (doc,))
+    assert plan.query.applicable_object == "个人" and "compare" not in plan.intents
+    assert plan.required == ("申请材料",) and "calculation" not in plan.intents
+    assert plan.entities["row"] == ("信息变更",)
+    assert ask("溪北家庭遮阳补贴申请材料", (doc,)).clarify == "MISSING_OBJECT"
+    both = ask("溪北个人和家庭申请家庭遮阳补贴，受理条件？", (doc,))
+    assert both.entities["applicable_object"] == ("个人", "家庭")
+    followup = ask("那首次材料呢？", (doc,), history=("溪北个人申请家庭遮阳补贴",))
+    assert followup.query.applicable_object == "个人"
+    assert followup.entities["row"] == ("首次申请",)
+    assert followup.required == ("申请材料",)
+    changed = ask(plan.query.question, (doc,), rewriter=lambda q: q.replace("个人", "家庭"))
+    assert changed.variants == (plan.query.question,)
+
+
+def test_subsidy_name_still_allows_explicit_amount_and_rule_requests():
+    docs = (civic(service_item="家庭遮阳补贴"),)
+    prefix = "溪北个人申请家庭遮阳补贴"
+    rule = ask(prefix + "的比例和上限是多少？", docs)
+    assert rule.required == ("补贴",) and "calculation" not in rule.intents
+    amount = ask(prefix + "，核定费用320元，能拿多少？", docs)
+    assert amount.required == ("补贴",) and "subsidy" in amount.intents and not amount.clarify
+    assert ask(prefix + "，帮我算算能拿多少？", docs).clarify == "MISSING_PARAMETER"
+    deadline = ask(prefix + "，2026-03-05受理，哪天办结？", docs)
+    assert not deadline.clarify and "deadline" in deadline.intents and "subsidy" not in deadline.intents
+    materials = ask(prefix + "，核定费用320元，要带什么材料？", docs)
+    assert materials.required == ("申请材料",) and "calculation" not in materials.intents
+
+
+@pytest.mark.parametrize(("phrase", "required", "rows"), [
+    ("遮阳布要用够多久才行", ("受理条件",), ()),
+    ("要持什么证才能申请", ("受理条件",), ()),
+    ("备案年限有什么要求", ("受理条件",), ()),
+    ("受理后多久能办好", ("办理时限",), ()),
+    ("办结要几个工作日", ("办理时限",), ()),
+    ("第一次去带啥", ("申请材料",), ("首次申请",)),
+    ("首次受理条件", ("受理条件",), ("首次申请",)),
+    ("首次办理要交哪份凭证", ("申请材料",), ("首次申请",)),
+    ("补交材料需在通知后几日内提交、办理要几个工作日", ("受理条件", "办理时限"), ("补交材料",)),
+    ("信息变更能否受理，有哪些例外", ("例外",), ("信息变更",)),
+    ("从交材料到领取回执要走什么流程", ("办理流程",), ()),
+    ("申请材料和办理流程", ("申请材料", "办理流程"), ()),
+    ("审批人的姓名是什么", ("审批人姓名",), ()),
+    ("工作人员什么时候下班", (), ()),
+])
+def test_civic_requests_preserve_the_field_and_row(phrase, required, rows):
+    plan = ask("溪北个人棚备，" + phrase, (civic(),))
+    assert plan.required == required and plan.entities.get("row", ()) == rows
+    assert not plan.clarify and "calculation" not in plan.intents
+
+
+def test_service_action_can_precede_the_item_without_matching_a_bare_noun():
+    doc = civic(service_item="邻里乐器课报名", aliases=())
+    plan = ask("个人要报名邻里乐器课，首次受理条件是什么？", (doc,))
+    assert plan.query.service_item == doc.service_item and plan.clarify == "MISSING_REGION"
+    assert not ask("个人咨询邻里乐器课排期", (doc,)).query.service_item
+
+
+def test_accepted_on_selects_the_rules_for_that_application_but_not_for_a_comparison(roof_policies):
+    prefix = "云溪区2025年3月4日受理屋顶绿化，"
+    plan = ask(prefix + "应当提交什么？", roof_policies)
+    assert plan.entities["accepted_on"] == ("2025-03-04",)
+    assert plan.query.as_of == date(2025, 3, 4) and not plan.clarify
+    assert plan.required == ("申请材料",) and "calculation" not in plan.intents
+    assert ask(prefix + "新旧政策对比", roof_policies).clarify == "MISSING_TIME"
+    assert ask(prefix + "还是2025-08-02受理，材料？", roof_policies).clarify == "MISSING_TIME"
+    assert ask(prefix + "材料？", roof_policies, as_of=date(2026, 1, 1)).clarify == "AMBIGUOUS_SCOPE"
+    assert ask(prefix + "现行政策申请材料？", roof_policies).clarify == "MISSING_TIME"
+
+
+@pytest.mark.parametrize(("locator", "field"), [("第3页", "page_number"), ("第3张幻灯片", "slide_number")])
+def test_a_locator_for_the_exception_clause_is_local_only_when_unambiguous(locator, field):
+    prefix = "溪北个人棚备"
+    question = prefix + "首次受理条件和" + locator + "的例外情况分别是什么？"
+    local = ask(question, (civic(),))
+    assert local.required == ("受理条件", "例外") and not local.clarify
+    assert local.entities["exception_" + field] == ("3",)
+    assert getattr(local.query, field) is None and "source" in local.intents
+    for plan in (ask(prefix + locator + "受理条件和例外", (civic(),)),
+                 ask(prefix + locator + "例外", (civic(),)), ask(question, (civic(),), **{field: 3})):
+        assert getattr(plan.query, field) == 3 and "exception_" + field not in plan.entities
+    assert ask(question, (civic(),), **{field: 4}).clarify == "AMBIGUOUS_SOURCE"
+
+
+@pytest.mark.parametrize("phrase", ["首次办理材料是什么", "信息变更需要提交哪些材料", "开门够多久才行"])
+def test_rewritten_civic_requests_keep_the_question_and_its_subject(phrase):
+    original = "溪北个人棚备" + phrase
+    plan = ask(original, (civic(),))
+    assert plan.variants[0] == original
+    assert plan.variants[1].startswith("溪北区个人雨棚备案")
+    assert "申请申请" not in plan.variants[1] and "材料申请材料" not in plan.variants[1]
+    if "够多久" in phrase:
+        assert "够多久" in plan.variants[1]
+
+
+def test_ask_about_a_material_deadline_does_not_request_a_workday_calculation():
+    plan = ask("溪北个人棚备最晚什么时候交材料？", (civic(),))
+    assert "calculation" not in plan.intents and not plan.clarify
+    assert plan.required == ("提交期限",)
+
+
+@pytest.mark.parametrize("phrase", ["是否受理", "能受理一人合办吗", "允许直接递交吗"])
+def test_eligibility_question_does_not_assume_every_case_is_excluded(phrase):
+    plan = ask("溪北个人棚备" + phrase, (civic(),))
+    assert "condition" in plan.intents and not plan.required
+
+
+def test_repeated_global_page_must_not_be_lifted_for_a_local_exception():
+    question = "溪北个人棚备第2页受理条件和第2页例外分别是什么？"
+    plan = ask(question, (civic(),))
+    assert plan.query.page_number == 2 and "exception_page_number" not in plan.entities
+
+
+def test_a_named_source_or_topic_can_identify_what_percentage_is_being_asked_for():
+    doc = civic(service_item="节能补助", title="溪北节能补助细则")
+    question = "比例和上限是多少？"
+    for plan in (ask("《溪北节能补助细则》" + question, (doc,)),
+                 ask("溪北个人" + question, (doc,), service_item="节能补助"),
+                 ask("那" + question, (doc,), history=("溪北个人节能补助",))):
+        assert plan.required == ("补贴",) and not plan.clarify
+    assert not ask("溪北个人棚备" + question, (civic(),)).required
+
+
+def test_passive_acceptance_and_unspecified_deadline_missing_basis():
+    full = ask("溪北个人棚备2025-05-03被受理，哪天办结？", (civic(),))
+    assert full.entities["accepted_on"] == ("2025-05-03",) and not full.clarify
+    assert "deadline" in full.intents
+    assert ask("溪北个人棚备截止日期是哪一天？", (civic(),)).clarify == "MISSING_PARAMETER"

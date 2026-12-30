@@ -80,3 +80,26 @@ def test_no_assumed_or_impossible_start(date_text):
     plan = calculation(f"{date_text}，何时办结？", "deadline")
     with pytest.raises(CalculationError, match="MISSING_PARAMETER"):
         compute(plan, (source(DEADLINE),), lambda day: True)
+
+
+@pytest.mark.parametrize("service", ["储能补助", "充电设施补贴"])
+def test_deadline_for_subsidized_service_keeps_date_and_calendar_checks(service):
+    question = f"{service}于2026年1月1日受理，哪天办结？"
+    plan = calculation(question, "deadline").model_copy(update={
+        "query": Query(question=question, service_item=service),
+    })
+    rules = source(DEADLINE), source(SUBSIDY)
+    result, trace = compute(plan, rules, lambda _: True)
+    assert result.value == "2026-01-03" and trace["op"] == "deadline"
+    with pytest.raises(CalculationError, match="CALENDAR_UNAVAILABLE"):
+        compute(plan, rules, None)
+
+
+@pytest.mark.parametrize("intents", [("calculation", "deadline"), ("calculation", "deadline", "subsidy")])
+def test_deadline_and_separate_subsidy_amount_cannot_share_one_result(intents):
+    question = "储能补贴于2026年1月1日受理，核定费用82元，补贴金额和办结日期分别是多少？"
+    plan = calculation(question).model_copy(update={
+        "query": Query(question=question, service_item="储能补贴"), "intents": intents,
+    })
+    with pytest.raises(CalculationError, match="UNCOVERED"):
+        compute(plan, (source(DEADLINE), source(SUBSIDY)), lambda _: True)

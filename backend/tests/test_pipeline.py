@@ -346,3 +346,62 @@ def test_failed_embedding_refresh_leaves_the_previous_snapshot_readable():
     embedder.embed.side_effect = None
     assert bench.ask(CIVIC).answer.verified
     assert not bench.ask(EQUIPMENT).retrieval.candidates
+
+
+def test_service_alias_does_not_request_other_districts_or_relax_an_explicit_source():
+    local = parsed(aliases=("屋顶种植", "屋顶绿化细则"), title="云溪区屋顶绿化指南")
+    remote = parsed(aliases=local.document.aliases, region="晴湖区", document_id="remote",
+                    document_number="晴服〔2024〕86号", document_family_id="remote-series",
+                    title="晴湖区屋顶绿化指南", text="屋顶绿化申请材料为规划图。")
+    bench = Workbench((local, remote), today=TODAY)
+    for question in ("晴湖区屋顶种植申请材料有哪些？", "按《屋顶绿化细则》，晴湖区申请材料有哪些？"):
+        result = bench.ask(Query(question=question))
+        assert result.answer.verified and "规划图" in result.answer.answer
+        assert {c.document_id for c in result.answer.claims} == {"remote"}
+    for source in (local.document.document_number, local.document.title, local.document.document_id):
+        wrong = bench.ask(Query(question=f"按{source}，晴湖区屋顶种植的申请材料？"))
+        assert wrong.answer.status == "refused" and not wrong.retrieval.context
+
+
+def test_application_materials_use_the_acceptance_snapshot_and_never_fall_back_on_conflicting_dates():
+    old = parsed(status="DEPRECATED", effective_to=date(2025, 4, 30), text="申请材料为施工图。")
+    new = parsed(document_id="revision", document_version="v2", effective_from=date(2025, 5, 1),
+                 supersedes=old.document.document_id, text="申请材料为平面图。")
+    bench = Workbench((old, new), today=TODAY)
+    for day, expected in ((date(2025, 4, 30), old), (date(2025, 5, 1), new)):
+        result = bench.ask(Query(question=f"云溪区在{day}受理屋顶绿化，应当提交什么？"))
+        assert result.answer.verified and not result.answer.calculations
+        assert {(c.document_id, c.effective_date) for c in result.answer.claims} == {
+            (expected.document.document_id, day),
+        }
+    conflict = bench.ask(Query(question="云溪区屋顶绿化2025-04-30受理或2025-05-02受理，申请材料有哪些？"))
+    assert conflict.answer.reason_code == "MISSING_TIME" and not conflict.retrieval.context
+
+
+def test_unknown_person_cannot_be_answered_with_workday_rules():
+    bench = Workbench((parsed(text="受理后八个工作日办结。"),), today=TODAY)
+    result = bench.ask(Query(question="云溪区屋顶绿化的审批人员姓名是什么？"))
+    assert result.answer.reason_code == "UNCOVERED" and not result.answer.claims
+
+
+@pytest.mark.parametrize("question", ["工作人员叫什么名字", "审批人姓名和办理时限是什么", "经办人是谁"])
+def test_workday_records_are_not_a_source_for_personnel_identity(question):
+    bench = Workbench((parsed(text="受理后3个工作日办结。"),), today=TODAY)
+    result = bench.ask(Query(question=f"云溪区屋顶绿化{question}？"))
+    assert result.answer.reason_code == "UNCOVERED" and not result.answer.claims
+
+
+def test_a_real_named_contact_field_remains_answerable():
+    bench = Workbench((parsed(text="经办人姓名为测试员甲。"),), today=TODAY)
+    answer = bench.ask(Query(question="云溪区屋顶绿化经办人是谁？")).answer
+    assert answer.verified and "测试员甲" in answer.answer
+
+
+def test_alias_cannot_stand_in_for_an_explicit_title_in_another_region():
+    local = parsed(title="云溪区屋顶绿化指南")
+    neighbor = parsed(aliases=(local.document.title,), region="晴湖区", document_id="other",
+                      title="晴湖区屋顶绿化指南", document_family_id="west")
+    result = Workbench((local, neighbor), today=TODAY).ask(
+        Query(question="根据《云溪区屋顶绿化指南》，晴湖区的申请材料有哪些？")
+    )
+    assert result.answer.status == "refused" and not result.retrieval.context
