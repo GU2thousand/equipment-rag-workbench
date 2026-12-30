@@ -116,7 +116,7 @@ class Snapshot:
         hit = restore_result(payload)
         docs = tuple(d for d in self.bench.documents if d.domain == query.domain and visible(d, actor))
         plan = understand(query, docs, self.bench.options, today=day)
-        allowed, _ = _scope(docs, actor, plan, day, self.bench.options)
+        allowed, _ = _scope(docs, plan, day, self.bench.options, self.bench._same_content)
         if not allowed or plan.query != hit.plan.query:
             return None
         for evidence in hit.retrieval.context:

@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from datetime import date, timedelta
 from itertools import product
 
@@ -252,9 +253,28 @@ def _snapshot(
     return tuple(current), tuple(expired)
 
 
-def _resolve(
-    documents: tuple[Document, ...], principal: Principal, plan: Plan, today: date
+def _districts_differ(
+    current: tuple[Document, ...], city: tuple[Document, ...], applicant: str,
+    same_content: Callable[[Document, Document], bool],
+) -> bool:
+    districts = {}
+    for d in current:
+        if d.region and d.region != _CITY:
+            districts.setdefault(d.region, []).append(d)
+    by_item = {d.service_item: d for d in city}
+    for region, rules in districts.items():
+        for rule in _preferred(tuple(rules), region, applicant):
+            general = by_item.get(rule.service_item)
+            if not general or not same_content(general, rule):
+                return True
+    return False
+
+
+def resolve_visible(
+    documents: tuple[Document, ...], plan: Plan, days: tuple[date, ...],
+    *, same_content: Callable[[Document, Document], bool] | None = None,
 ) -> tuple[tuple[Document, ...], str | None]:
+    """Resolve versions, precedence and conflicts on an ACL-filtered catalog."""
     query = plan.query
     if plan.clarify or plan.entities.get("unmatched_source"):
         return (), None
@@ -265,13 +285,11 @@ def _resolve(
     catalog = {
         d.document_id: d
         for d in documents
-        if d.domain == query.domain
-        and visible(d, principal)
-        and (not items or d.service_item in items)
+        if d.domain == query.domain and (not items or d.service_item in items)
     }
     allowed = {}
     reason = None
-    for day in query.compare_dates or (query.as_of or today,):
+    for day in days:
         current, expired = _snapshot(catalog, query.document_ids, day)
         if not scoped and not regions and not applicants:
             allowed.update((d.document_id, d) for d in current)
@@ -279,6 +297,11 @@ def _resolve(
         selected = set()
         for region, applicant in product(regions or ("",), applicants or ("",)):
             active = _preferred(current, region, applicant)
+            if (
+                same_content and region == _CITY and not plan.entities.get("region")
+                and _districts_differ(current, active, applicant, same_content)
+            ):
+                return (), "MISSING_REGION"
             if scoped:
                 covered = {d.service_item for d in active}
                 if any(
@@ -298,6 +321,18 @@ def _resolve(
                 selected.add(d.document_id)
         allowed.update((d.document_id, d) for d in current if d.document_id in selected)
     return tuple(allowed.values()), reason
+
+
+def eligible_on(allowed: tuple[Document, ...], plan: Plan, day: date) -> tuple[Document, ...]:
+    """Restrict already authorized evidence to the rules preferred on one day."""
+    return resolve_visible(allowed, plan, (day,))[0]
+
+
+def _resolve(
+    documents: tuple[Document, ...], principal: Principal, plan: Plan, today: date
+) -> tuple[tuple[Document, ...], str | None]:
+    catalog = tuple(d for d in documents if visible(d, principal))
+    return resolve_visible(catalog, plan, plan.query.compare_dates or (plan.query.as_of or today,))
 
 
 def eligible(

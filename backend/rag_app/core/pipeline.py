@@ -11,7 +11,7 @@ from uuid import uuid4
 from .answer import SemanticVerifier, generate
 from .calculations import Calendar
 from .chunking import chunks
-from .eligibility import disposition, eligible, visible
+from .eligibility import resolve_visible, visible
 from .models import (
     Answer,
     Chunk,
@@ -40,19 +40,21 @@ def _ms(start: float) -> float:
 
 
 def _scope(
-    catalog: tuple[Document, ...], principal: Principal, plan: Plan, day: date, options: Options,
+    catalog: tuple[Document, ...], plan: Plan, day: date, options: Options,
+    same_content: Callable[[Document, Document], bool],
 ) -> tuple[tuple[Document, ...], str | None]:
     query = plan.query
     if plan.clarify or plan.entities.get("unmatched_source") or not query.question.strip():
         return (), None
-    if options.understand and query.domain == "civic" and not (
-        query.service_item or plan.entities.get("service_item") or query.document_ids or plan.sources
-    ):
+    infer_region = options.understand and query.domain == "civic" and not (query.document_ids or plan.sources)
+    if infer_region and not (query.service_item or plan.entities.get("service_item")):
         return (), None
-    reason = disposition(catalog, principal, plan, day)
+    allowed, reason = resolve_visible(
+        catalog, plan, query.compare_dates or (query.as_of or day,),
+        same_content=same_content if infer_region else None,
+    )
     if reason:
         return (), reason
-    allowed = eligible(catalog, principal, plan, day)
     if set(query.document_ids).difference(d.document_id for d in allowed):
         return (), None
     if plan.sources:
@@ -140,6 +142,17 @@ class Workbench:
         updated.index = self.index.refresh(updated.chunks)
         return updated
 
+    def _same_content(self, city: Document, district: Document) -> bool:
+        def content(doc: Document):
+            parsed, _ = self._parts[doc.document_id]
+            return tuple(
+                (b.kind, b.original_text, b.heading_path, b.section_path, b.table_title,
+                 b.headers, b.cells, b.units, b.footnotes)
+                for b in parsed.blocks
+            )
+
+        return content(city) == content(district)
+
     def ask(self, query: Query, principal: Principal = _ANONYMOUS) -> Result:
         started = monotonic()
         day = self.today or date.today()
@@ -148,7 +161,12 @@ class Workbench:
         timings = {"query": _ms(started)}
 
         start = monotonic()
-        allowed, reason = _scope(catalog, principal, plan, day, self.options)
+        allowed, reason = _scope(catalog, plan, day, self.options, self._same_content)
+        if reason == "MISSING_REGION":
+            plan = plan.model_copy(update={
+                "query": plan.query.model_copy(update={"region": ""}),
+                "clarify": reason, "intents": (*plan.intents, "clarify"),
+            })
         timings["eligibility"] = _ms(start)
         start = monotonic()
         retrieval = self.index.search(plan, allowed, self.options, ranker=self._ranker)

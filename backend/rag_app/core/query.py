@@ -5,7 +5,7 @@ import unicodedata
 from calendar import monthrange
 from collections import Counter
 from collections.abc import Callable, Iterable
-from datetime import date
+from datetime import date, timedelta
 
 from ..indexing import explicit_source
 from .dictionaries import (
@@ -29,9 +29,15 @@ _UNIT = aliases(UNITS)
 _UNIT_CASES = Counter(unit.casefold() for unit in UNITS)
 _GROUPED_MONEY = re.compile(r"(?<![\d,.])\d{1,3}(?:,\d{3})+(?:\.\d+)?(?=\s*万?元)")
 _MEASURE = re.compile(r"(?<![A-Za-z0-9.])([+\-]?\d+(?:\.\d+)?)\s*(" + _pattern(_UNIT) + r")(?![a-zA-Z])")
+_UNIT_SYMBOL = r"(?<![a-zA-Z0-9.])[+\-]?\d+(?:\.\d+)?\s*[a-zA-ZμΩ°]+(?:[/·][a-zA-ZμΩ°]+)*(?![a-zA-Z0-9])"
+_LATIN = re.compile(rf"({_UNIT_SYMBOL})|[a-zA-Z]+")
 _MODEL = re.compile(r"(?<![a-z0-9])(?:[a-z]+-?\d+[a-z0-9]*)(?:[-.][a-z0-9]+)*(?![a-z0-9])", re.IGNORECASE)
 _CODE = re.compile(r"(?<![a-z0-9])D\d{2}(?![a-z0-9])", re.IGNORECASE)
 _NUMBER = re.compile(r"[\[【(〔]\s*((?:19|20)\d\d)\s*[]】)〕]\s*(\d+)\s*号")
+_NUMBER_LEAD = re.compile(
+    r"(?:依据|根据|依照|按照|参照|参考|文号|文件|政策|关于|比较|对比|对照|查阅|查询|解读|"
+    r"按|据|问|查|看|见|从|在|与|和|或|及|跟|为|是)$"
+)
 _WORDS = {
     domain: aliases(terms) | _UNIT | (aliases(OBJECTS) | aliases(ROWS) if domain == "civic" else
                                     {t: t for t in (*EQUIPMENT_ACTIONS, *EQUIPMENT_WARNINGS)})
@@ -53,7 +59,7 @@ def _normalize(text: str) -> str:
     text = _GROUPED_MONEY.sub(lambda m: m[0].replace(",", ""), text)
     text = _NUMBER.sub(r"〔\1〕\2号", text)
     text = re.sub(r"\s*(〔\d{4}〕)", r"\1", text)
-    text = re.sub(r"[a-zA-Z]+", lambda m: m[0] if m[0] in _UNIT else m[0].lower(), text)
+    text = _LATIN.sub(lambda m: m[0] if m[1] or m[0] in _UNIT else m[0].lower(), text)
     text = _MEASURE.sub(lambda m: m[1] + _UNIT[m[2]], text)
     return _MODEL.sub(lambda m: m[0].upper(), text)
 
@@ -79,10 +85,14 @@ def tokenize(text: str, domain: Domain) -> tuple[str, ...]:
 _Entities = dict[str, tuple[str, ...]]
 _Sources = dict[str, list[Document]]
 _Scopes = dict[str, dict[str, str]]
+_YEAR_OFFSETS = {"前": -2, "去": -1, "上": -1, "今": 0, "本": 0, "明": 1, "后": 2}
+_DAY_OFFSETS = {"前天": -2, "昨天": -1, "昨日": -1, "明天": 1, "明日": 1, "后天": 2}
+_RELATIVE_YEAR = rf"[{''.join(_YEAR_OFFSETS)}](?=年)"
 _DATE = re.compile(
-    r"(?<![a-zA-Z0-9])((?:19|20)\d\d)(?:年(?:\s*(\d+)月"
+    rf"(?:((?<![a-zA-Z0-9])(?:19|20)\d\d|{_RELATIVE_YEAR})(?:年(?:\s*(\d+)月"
     rf"(?:\s*(\d+)(?:[日号]|(?!\d|{_pattern(_UNIT)})))?)?"
     r"|[-./](\d+)[-./](\d+)|-(\d+)|(?=$|\s|[?、,]|版|和|与|对比|政策|保修|标准))"
+    rf"|({_pattern(_DAY_OFFSETS)}))"
 )
 _PUBLICATION = r"(?:发布|公布|印发|发文|制定)"
 _LOCATION = re.compile(r"第\s*(\d{1,4})\s*(页|张(?:幻灯片)?|张?幻灯片)|(?:幻灯片|slide)\s*#?(\d{1,4})", re.IGNORECASE)
@@ -103,12 +113,13 @@ _PAST = re.compile(
     r"新旧|当时|(?:历史|原来?|旧|以前|之前|过去|以往|往年)的?"
     r"(?:版本?|政策|文件|规定|规则|条款|标准|办法|细则|时期|年度)"
 )
-_CURRENT = re.compile(r"现行|最新|当前|现在|今天|新版|新政策")
+_CURRENT = re.compile(r"现行|最新|当前|现在|目前|今天|今日|新版|新政策")
+_TIME_LABEL = rf"(?:{_PAST.pattern}|{_CURRENT.pattern})"
+_TIME_REFERENCE = rf"(?:{_DATE.pattern}(?:\s*的?\s*{_TIME_LABEL})?|{_TIME_LABEL})"
 _EXCLUDED_TIME = re.compile(
     r"(?<![不没])(?:不(?:是|要|用|必|需(?:要)?|想|再)?|无[需须]|别|非|排除|忽略)\s*"
     r"(?:查(?:询)?|看|参考|考虑|按|采用|包含|包括|问|对比|比较|对照)?\s*"
-    rf"(?:{_DATE.pattern}\s*的?\s*)?(?:{_PAST.pattern}|{_CURRENT.pattern})"
-    rf"|(?:{_PAST.pattern}|{_CURRENT.pattern})\s*(?:不[要用必]|无[需须])"
+    rf"{_TIME_REFERENCE}|{_TIME_REFERENCE}\s*(?:不[要用必]|无[需须])"
     r"(?:查询?|看|参考|考虑|对比|比较)(?=$|[\s,.;?!])"
 )
 _CODE_JOIN = r"[a-zA-Z0-9][._-]?[a-zA-Z0-9]"
@@ -134,6 +145,8 @@ def _catalog(documents: tuple[Document, ...]) -> tuple[_Sources, _Scopes]:
     nicknames: _Sources = {}
     scopes = {"region": {}, "service_item": {}, "applicable_object": aliases(OBJECTS)}
     for doc in documents:
+        if doc.domain == "civic" and not doc.region:
+            scopes["region"]["市级"] = "市级"
         for field in _SCOPE:
             value = getattr(doc, field)
             if value and value != "不限":
@@ -196,6 +209,10 @@ def _sources(text: str, catalog: _Sources, entities: _Entities) -> tuple[tuple[s
         elif raw[0] != "《" and key in catalog:
             before = text[max(0, match.start() - 2):match.start()]
             after = text[match.end():match.end() + 2]
+            if (_NUMBER.search(raw) and not _NUMBER_LEAD.search(before)
+                    and (issuer := re.search(r"\w+$", text[:match.start()]))):
+                unknown.append(issuer[0] + raw)
+                return " "
             if re.search(_CODE_JOIN + "$", before + raw[0]) or re.match(_CODE_JOIN, raw[-1] + after):
                 return raw
         matches = catalog.get(key, [])
@@ -227,19 +244,29 @@ def _sources(text: str, catalog: _Sources, entities: _Entities) -> tuple[tuple[s
     return _unique(ids), text_without_sources
 
 
-def _dates(text: str, entities: _Entities) -> tuple[tuple[date, ...], bool]:
+def _dates(text: str, entities: _Entities, today: date | None) -> tuple[tuple[date, ...], bool]:
     days, accepted, years, months, published = [], [], [], [], []
     entities["accepted_on"] = ()
     text = _MODEL.sub(" ", text)
     for m in _DATE.finditer(text):
-        year, month, day, alt_month, alt_day, iso_month = m.groups()
+        year, month, day, alt_month, alt_day, iso_month, relative_day = m.groups()
         month = month or alt_month or iso_month
         day = day or alt_day
         if len(month or "") > 2 or len(day or "") > 2:
             return (), True
         try:
-            value = date(int(year), int(month or 1), int(day or 1))
-        except ValueError:
+            if relative_day:
+                if not today:
+                    return (), True
+                value = today + timedelta(days=_DAY_OFFSETS[relative_day])
+                month, day = str(value.month), str(value.day)
+            else:
+                if year in _YEAR_OFFSETS:
+                    if not today:
+                        return (), True
+                    year = str(today.year + _YEAR_OFFSETS[year])
+                value = date(int(year), int(month or 1), int(day or 1))
+        except (ValueError, OverflowError):
             return (), True
         if (re.match(r"\s*[之以][前后]", text[m.end():])
                 or re.search(r"(?<![不未])[早晚]于\s*$", text[:m.start()])):
@@ -312,21 +339,26 @@ def _time_and_location(
     query: Query, text: str, rest: str, entities: _Entities, source: Document | None,
     today: date | None, required: tuple[str, ...],
 ) -> tuple[Query, str | None]:
-    days, invalid = _dates(rest, entities)
+    days, invalid = _dates(rest, entities, today)
     changes = {}
     clarify = None
     explicit = query.compare_dates or ((query.as_of,) if query.as_of else ())
     past = _PAST.search(rest)
-    compare_now = _COMPARE.search(rest) and re.search(rf"[和与跟、]\s*(?:{_CURRENT.pattern})", rest)
-    if compare_now and today and not explicit and len(days) == 1 and days[0] != today:
+    current = _CURRENT.search(rest)
+    compare_now = current and days and _COMPARE.search(rest)
+    if compare_now and today and not explicit and today not in days:
         days = (*days, today)
         entities["time"] = (*entities["time"], today.isoformat())
-    comparison = query.compare_dates or "新旧" in rest or compare_now or (past and _CURRENT.search(rest))
+    comparison = query.compare_dates or "新旧" in rest or compare_now or (past and current)
+    if current and today and days and not comparison and not explicit:
+        explicit = (today,)
     if invalid or (comparison and len(set(explicit or days)) < 2):
         clarify = "MISSING_TIME"
+    elif current and explicit and today not in explicit:
+        clarify = "AMBIGUOUS_SCOPE" if today else "MISSING_TIME"
     elif query.domain == "civic" and entities["accepted_on"] and not days and not comparison:
         accepted = _single(entities["accepted_on"])
-        if not accepted or (_CURRENT.search(rest) and (not today or accepted != today.isoformat())):
+        if not accepted or (current and (not today or accepted != today.isoformat())):
             clarify = "MISSING_TIME"
         elif query.as_of and query.as_of.isoformat() != accepted:
             clarify = "AMBIGUOUS_SCOPE"
@@ -524,25 +556,26 @@ _PROTECTED_WORDS = {
 }
 _PROTECTED = {
     domain: re.compile(
-        r"[+\-]?\d+(?:\.\d+)?|[≥≤=<>%]|不超过|不低于|不少于|不高于|大于|小于|低于|高于|超过|至少|至多|"
+        rf"{_UNIT_SYMBOL}|[+\-]?\d+(?:\.\d+)?|[≥≤=<>%≠≈]|不?(?:[大小高低多少等]于|超过)|至少|至多|最多|最少|"
         r"上限|下限|以上|以下|除外|不(?:得|必|能|可|应|许|用|需要|允许|要求)|无需|无须|"
-        rf"{_PAST.pattern}|{_CURRENT.pattern}|[之以][前后]|[早晚]于|[不没无否非未勿禁拒免]|(?:not|never|without)|"
+        rf"{_TIME_LABEL}|{_RELATIVE_YEAR}年|{_pattern(_DAY_OFFSETS)}|[之以][前后]|[早晚]于|"
+        r"[不没无否非未勿禁拒免]|(?:not|never|without)|"
         + _pattern(words), re.IGNORECASE,
     )
     for domain, words in _PROTECTED_WORDS.items()
 }
 
 
-def _protected(text: str, domain: Domain) -> tuple[tuple[str, ...], _Entities]:
+def _protected(text: str, domain: Domain, today: date | None) -> tuple[tuple[str, ...], _Entities]:
     dates: _Entities = {}
-    _dates(text, dates)
+    _dates(text, dates, today)
     words = _PROTECTED_WORDS[domain]
     return tuple(words.get(word, word) for word in _PROTECTED[domain].findall(text)), dates
 
 
 def _variants(
     query: Query, text: str, scopes: _Scopes, catalog: _Sources, additions: tuple[str, ...],
-    rewriter: Callable[[str], str] | None,
+    rewriter: Callable[[str], str] | None, today: date | None,
 ) -> tuple[tuple[str, ...], str]:
     original = (query.question,)
     contextual = " ".join((*additions, text))
@@ -564,12 +597,12 @@ def _variants(
             return original, "rewrite_failed"
     if not isinstance(proposed, str) or not proposed.strip() or len(proposed) > 2000:
         return original, "rewrite_failed"
-    if proposed == query.question:
-        return original, "unchanged"
     normalized = _normalize(proposed)
+    if normalized == text:
+        return original, "unchanged"
     before, request = _extract(contextual, query.domain, scopes)
     after, revised = _extract(normalized, query.domain, scopes)
-    if (_protected(contextual, query.domain) != _protected(normalized, query.domain)
+    if (_protected(contextual, query.domain, today) != _protected(normalized, query.domain, today)
             or before != after
             or _required(request, query.domain, before.get("service_item", ()))
             != _required(revised, query.domain, after.get("service_item", ()))
@@ -620,7 +653,7 @@ def understand(
     elif not options.rewrite or clarify:
         reason = "disabled" if not options.rewrite else "clarify"
     else:
-        variants, reason = _variants(query, text, scopes, catalog, additions, rewriter)
+        variants, reason = _variants(query, text, scopes, catalog, additions, rewriter, today)
     return Plan(
         query=effective, normalized=text, variants=variants, intents=tuple(intents),
         entities={k: v for k, v in entities.items() if v}, sources=sources,

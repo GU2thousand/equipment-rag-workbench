@@ -12,6 +12,7 @@ from graphql import (
     validate,
 )
 
+from .eligibility import _preferred, _scope
 from .models import Document, Locator, Plan, Principal, Query, Result
 from .postgres import Catalog, PostgresStore
 
@@ -151,6 +152,25 @@ def _location(loc: Locator) -> dict:
     }
 
 
+def _list_matches(documents: tuple[Document, ...], request: Query) -> tuple[Document, ...]:
+    if request.service_item:
+        documents = tuple(d for d in documents if d.service_item == request.service_item)
+    if not request.region and not request.applicable_object:
+        return documents
+
+    groups: dict[tuple[str, str], list[Document]] = {}
+    for doc in documents:
+        region, _, applicant = _scope(doc)
+        key = request.region or region, request.applicable_object or applicant
+        groups.setdefault(key, []).append(doc)
+    selected = {
+        doc.document_id
+        for (region, applicant), group in groups.items()
+        for doc in _preferred(tuple(group), region, applicant)
+    }
+    return tuple(d for d in documents if d.document_id in selected)
+
+
 def _documents(catalog: Catalog, docs: tuple[Document, ...], info) -> dict[str, dict]:
     ids = {doc.document_id for doc in docs}
     blocks = catalog.blocks(ids) if any("blocks" in _fields(node) for node in info.field_nodes) else {}
@@ -249,9 +269,15 @@ def execute_query(
         if not 1 <= first <= 50 or not 0 <= offset <= 10000:
             raise ValueError("invalid page")
         request = _query(**filters)
-        plan = Plan(query=request, normalized=request.question, variants=(request.question,))
+        snapshot = Query(
+            question=request.question,
+            domain=request.domain,
+            as_of=request.as_of,
+            document_ids=request.document_ids,
+        )
+        plan = Plan(query=snapshot, normalized=request.question, variants=(request.question,))
         with store.catalog(principal, plan, today) as catalog:
-            selected = catalog.documents[offset : offset + first]
+            selected = _list_matches(catalog.documents, request)[offset : offset + first]
             return list(_documents(catalog, selected, info).values())
 
     def document(info, **filters):
