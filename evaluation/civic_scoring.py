@@ -8,7 +8,9 @@ from collections import Counter
 from collections.abc import Mapping
 
 from rag_app.core.calculations import CalculationError, compute
+from rag_app.core.dictionaries import EQUIPMENT
 from rag_app.core.models import Chunk, Claim, Locator, Result
+from rag_app.core.selection import child_only, compact_table, in_scope
 
 LANES = ("dense", "bm25", "fused", "reranked", "final")
 CUTOFFS = (1, 3, 5, 10)
@@ -206,22 +208,32 @@ def _rank_metrics(rows: list[dict], lane: str) -> dict:
     return metrics
 
 
+def _column_pattern(attribute: str, unit: str) -> re.Pattern:
+    label = re.escape(_normalize(attribute))
+    if not unit:
+        return re.compile(label)
+    unit = re.escape(_normalize(unit))
+    return re.compile(rf"{label}(?:\({unit}\)|\[{unit}\]|【{unit}】|/?{unit})?")
+
+
 def _table_support(claim: Claim, chunk: Chunk, quote: str, text: str) -> bool:
-    if not (claim.value and claim.attribute):
+    if not (claim.value and claim.attribute and chunk.cells and len(chunk.cells) == len(chunk.headers)):
         return False
     value = _facts(claim.value)
     unit = _normalize(claim.unit)
     attribute = _normalize(claim.attribute)
-    if claim.object and (_normalize(claim.object) not in quote or _normalize(claim.object) not in text):
+    subject = _normalize(next((c for h, c in zip(chunk.headers, chunk.cells) if "型号" in h), chunk.cells[0]))
+    if not subject or _normalize(claim.object) != subject or subject not in quote or subject not in text:
         return False
     if attribute not in text or not _contains(text, _facts(claim.value + claim.unit), check_polarity=True):
         return False
     rest = text.replace(_facts(claim.value + claim.unit), "", 1).replace(attribute, "", 1)
-    if rest.replace(_normalize(claim.object), "", 1).strip("的为是:,。;()"):
+    if rest.replace(subject, "", 1).strip("的为是:,。;()"):
         return False
+    label = _column_pattern(attribute, unit)
     for i, (header, cell) in enumerate(zip(chunk.headers, chunk.cells)):
-        column = _normalize(header)
-        if attribute not in column or _facts(cell) not in quote or attribute not in quote:
+        column = _normalize(header.rsplit(" / ", 1)[-1])
+        if not label.fullmatch(column) or _facts(cell) not in quote or attribute not in quote:
             continue
         if value != _facts(cell) and value + unit != _facts(cell):
             continue
@@ -248,10 +260,7 @@ def _header_support(claim: Claim, header: Chunk, supported: list[tuple[Claim, Ch
     printed = [part.strip() for part in re.split(r"\||\t", header.original_text.strip("|"))]
     if len(printed) != len(header.headers):
         return False
-    unit = re.escape(_normalize(claim.unit))
-    column = re.compile(
-        rf"{re.escape(_normalize(claim.object))}(?:\({unit}\)|\[{unit}\]|【{unit}】|/?{unit})?"
-    )
+    column = _column_pattern(claim.object, claim.unit)
     for term, row in supported:
         at = row.locator
         if (
@@ -297,8 +306,8 @@ def _comparison_prefix(result: Result, chunk: Chunk) -> str:
     return "".join(labels)
 
 
-def _inline_bindings(rendered: str, claims: tuple[Claim, ...]) -> tuple[set[tuple[str, str]], bool]:
-    expected = Counter((_normalize(c.text), c.citation_id) for c in claims)
+def _inline_bindings(rendered: str, lines: Counter[tuple[str, str]]) -> tuple[set[tuple[str, str]], bool]:
+    expected = Counter((_normalize(text), ref) for text, ref in lines)
     shown = Counter()
     offset = 0
     for group in CITATION_GROUP.finditer(rendered):
@@ -310,7 +319,27 @@ def _inline_bindings(rendered: str, claims: tuple[Claim, ...]) -> tuple[set[tupl
     return supported, shown == expected and not rendered[offset:].strip("。,;.")
 
 
-def _supported(claim: Claim, result: Result, chunk: Chunk, visible: str) -> bool:
+def _parameter_support(claim: Claim, text: str, models: tuple[str, ...]) -> bool:
+    if claim.attribute not in EQUIPMENT or not claim.value or not claim.unit:
+        return False
+    if models and (
+        claim.object not in models
+        or not re.search(rf"(?<![A-Z0-9]){re.escape(claim.object)}(?![A-Z0-9.-])", text.upper())
+    ):
+        return False
+    labels = (claim.attribute, *EQUIPMENT[claim.attribute])
+    label = "|".join(re.escape(_normalize(name)) for name in labels)
+    unit = re.escape(_normalize(claim.unit))
+    value = _normalize(claim.value)
+    interval = re.fullmatch(rf"([+-]?{NUMBER})(至|到|~|—|-)([+-]?{NUMBER})", value)
+    if interval:
+        amount = rf"{re.escape(interval[1])}(?:{unit})?{re.escape(interval[2] + interval[3])}"
+    else:
+        amount = re.escape(value)
+    return bool(re.search(rf"(?:{label})(?:为|是|:|约为|=)?{amount}{unit}(?:[,;、。!]|$)", text))
+
+
+def _supported(claim: Claim, result: Result, chunk: Chunk, visible: str, *, shared: bool) -> bool:
     document = chunk.document
     if (
         claim.document_id != document.document_id
@@ -360,7 +389,11 @@ def _supported(claim: Claim, result: Result, chunk: Chunk, visible: str) -> bool
             and _facts(str(log["result"]) + claim.unit) == value
             for log in result.answer.calculations
         )
-    return claim.support == "extractive" and _contains(quote, text, check_polarity=True)
+    if claim.support != "extractive" or not _contains(quote, text, check_polarity=True):
+        return False
+    if document.domain == "equipment" and shared:
+        return _parameter_support(claim, text, result.plan.models)
+    return True
 
 
 CLARIFICATIONS = {
@@ -445,17 +478,48 @@ def _calculation_supported(result: Result, supported: list[tuple[Claim, Chunk]],
     )
 
 
-def _answer_checks(case: dict, result: Result | None, tags: set) -> dict:
-    groups = case["required_evidence_groups"]
-    points = case["gold_answer_points"]
-    answer = result.answer if result else None
+def _bindings(result: Result, chunks: Mapping[str, Chunk] | None) -> dict[tuple[str, str], tuple[Chunk, str]]:
+    retrieval = result.retrieval
     bindings = {}
-    evidence_list = result.retrieval.context if result else ()
-    ids = [item.citation_id for item in evidence_list]
-    for evidence in evidence_list:
-        if ids.count(evidence.citation_id) != 1:
+    ids = Counter(item.citation_id for item in retrieval.context)
+    candidates = {hit.chunk.chunk_id: hit.chunk for hit in retrieval.candidates}
+
+    def matches_source(chunk: Chunk) -> bool:
+        candidate = candidates.get(chunk.chunk_id)
+        source = chunks.get(chunk.chunk_id) if chunks is not None else None
+        if candidate is None and source is None:
+            return chunks is None
+        return all(child_only(c) == child_only(chunk) for c in (candidate, source) if c is not None)
+
+    for evidence in retrieval.context:
+        members = evidence.members or (evidence.chunk,)
+        if (
+            ids[evidence.citation_id] != 1
+            or evidence.chunk not in members
+            or len({c.chunk_id for c in members}) != len(members)
+            or not all(matches_source(c) for c in members)
+        ):
             continue
-        for chunk in evidence.members or (evidence.chunk,):
+        if any(c.locator.table_id for c in members) and evidence.text != "\n".join(c.text for c in members):
+            if len({c.block_id for c in members}) != len(members) or not all(
+                in_scope(c, result.plan.query) for c in members
+            ):
+                continue
+            if evidence.text == compact_table(members):
+                for chunk in members:
+                    bindings[evidence.citation_id, chunk.chunk_id] = chunk, chunk.text
+                continue
+            if evidence.text != evidence.chunk.text or not all(
+                c == evidence.chunk
+                or (
+                    c.text == c.original_text
+                    and c.text in evidence.chunk.footnotes
+                    and c.text in evidence.text
+                )
+                for c in members
+            ):
+                continue
+        for chunk in members:
             if chunk.document != evidence.chunk.document or chunk.parent_id != evidence.chunk.parent_id:
                 continue
             if chunk != evidence.chunk and not chunk.parent_id:
@@ -463,19 +527,31 @@ def _answer_checks(case: dict, result: Result | None, tags: set) -> dict:
             if evidence.members and _normalize(chunk.text) not in _normalize(evidence.text):
                 continue
             bindings[evidence.citation_id, chunk.chunk_id] = chunk, evidence.text
+    return bindings
+
+
+def _answer_checks(case: dict, result: Result | None, tags: set, chunks: Mapping[str, Chunk] | None) -> dict:
+    groups = case["required_evidence_groups"]
+    points = case["gold_answer_points"]
+    answer = result.answer if result else None
+    bindings = _bindings(result, chunks) if result else {}
     context = [
         any(_matches(group, chunk, visible) for chunk, visible in bindings.values()) for group in groups
     ]
     claims = answer.claims if answer else ()
     rendered = _normalize(answer.answer) if answer else ""
-    inline_bindings, exact = _inline_bindings(rendered, claims)
+    lines = Counter((c.text, c.citation_id) for c in claims)
+    inline_bindings, exact = _inline_bindings(rendered, lines)
     supported = []
     mismatch = False
     target = case.get("applicable_object")
+    seen = set()
     for claim in claims:
+        key = claim.claim_id, claim.citation_id
         binding = bindings.get((claim.citation_id, claim.chunk_id))
-        if not binding:
+        if not binding or key in seen:
             continue
+        seen.add(key)
         chunk, visible = binding
         named_object = claim.object in ("个人", "企业", "社会组织", "个体工商户", "家庭")
         source_object = chunk.document.applicable_object
@@ -493,7 +569,7 @@ def _answer_checks(case: dict, result: Result | None, tags: set) -> dict:
             claim.document_id in case["allowed_sources"]
             and claim.document_id not in case["forbidden_sources"]
             and (_normalize(claim.text), claim.citation_id) in inline_bindings
-            and _supported(claim, result, chunk, visible)
+            and _supported(claim, result, chunk, visible, shared=lines[claim.text, claim.citation_id] > 1)
         ):
             supported.append((claim, chunk))
 
@@ -510,7 +586,9 @@ def _answer_checks(case: dict, result: Result | None, tags: set) -> dict:
     declared = set(answer.citations) if answer else set()
     bound = {claim.citation_id for claim in claims}
     unbound_ids = (inline | declared) - bound
-    attributed = bool(claims and inline == declared == bound and exact)
+    attributed = bool(
+        claims and inline == declared == bound and len(answer.citations) == len(declared) and exact
+    )
     citations = [
         any(_matches(group, chunk, claim.original_quote) for claim, chunk in supported) for group in groups
     ]
@@ -572,7 +650,7 @@ def score(case: dict, result: Result | None, *, chunks: Mapping[str, Chunk] | No
         )
 
     tags = set(row["tags"]) | {row["task_type"]}
-    checks = _answer_checks(case, result, tags)
+    checks = _answer_checks(case, result, tags, chunks)
     groups = case["required_evidence_groups"]
     answerable = expected == "answered"
     behavior = not error and expected == actual and case["reason_code"] == reason
