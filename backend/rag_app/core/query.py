@@ -588,6 +588,8 @@ def _variants(
             terms = ATTRIBUTES[query.domain]
             names = aliases({k: terms[k] for k in ("操作步骤", "起算点", "噪声")})
         proposed = re.sub(_pattern(names), lambda match: names[match[0]], contextual)
+        if query.domain == "civic":
+            proposed = re.sub(r"(补贴|补助)多少(?:钱)?(?=呢?\s*[?!.]?$)", r"\1金额是多少", proposed)
     else:
         try:
             proposed = rewriter(" ".join((*additions, query.question)))

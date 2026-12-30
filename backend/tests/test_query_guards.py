@@ -112,3 +112,21 @@ def test_only_distinct_rewrites_reach_retrieval(bench):
     plan = understand(query, (), Options(), rewriter=lambda q: q.replace("３ 千伏吗？", "3 kV吗?"))
     assert plan.entities["unit"] == ("kV",) and plan.entities["quantity"] == ("3",)
     assert plan.variants == (query.question,)
+
+
+@pytest.mark.parametrize("ask", ["实际补贴多少？", "补助多少钱", "补贴多少呢？"])
+def test_colloquial_subsidy_uses_a_distinct_amount_query(bench, ask):
+    question = "滨泽区栈桥翻修核定费用为１２０.５０元，" + ask
+    plan = understand(Query(question=question), bench.documents, Options(), today=TODAY)
+    assert plan.rewrite_reason == "rewritten"
+    original, expanded = plan.variants
+    assert original == question
+    assert "120.50元" in expanded and "金额是多少" in expanded
+    assert "subsidy" in plan.intents
+
+
+@pytest.mark.parametrize("ask", ["补贴多少个月", "补助多少人", "补贴多少次", "补贴多少比例"])
+def test_subsidy_counts_and_ratios_are_not_money(bench, ask):
+    question = f"滨泽区栈桥翻修{ask}？"
+    plan = understand(Query(question=question), bench.documents, Options(), today=TODAY)
+    assert plan.variants == (question,)
