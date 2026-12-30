@@ -386,6 +386,97 @@ def test_quarantine_formula_sheet_without_publishing_any_values_from_it():
     assert item.reason == "unverified_formula" and item.locator.sheet_name == "待核实"
 
 
+def test_isolated_merged_prose_survives_formula_table_quarantine(tmp_path):
+    from openpyxl import Workbook
+    from rag_app.core.chunking import chunks
+
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "交接"
+    sheet.append(["盘点表"])
+    sheet.append(["批次", "库存", "合计"])
+    sheet.append(["K37", 493, "=SUM(B3:B4)"])
+    sheet.append(["K38", 278])
+    sheet.append(["注：数量待核对。"])
+    notes = {7: "送货请使用北门。", 8: "请先到门卫处登记。", 10: "周末请提前预约。"}
+    for row, text in notes.items():
+        sheet[f"A{row}"] = text
+    for row in (1, 5, *notes):
+        sheet.merge_cells(f"A{row}:H{row}")
+    data = package_bytes(book)
+    parsed = parse_document(source(data, "notes.xlsx"), data, cache_dir=tmp_path)
+    assert not parsed.needs_review and not list(tmp_path.iterdir())
+    assert parsed.warnings == ("unverified_formula:交接",)
+    review, = review_queue((parsed,))
+    assert review.reason == "unverified_formula" and review.locator.sheet_name == "交接"
+    assert [b.original_text for b in parsed.blocks] == list(notes.values())
+    for strategy in ("window", "row", "parent", "title", "summary", "questions"):
+        parts = chunks(parsed, strategy)
+        assert [c.original_text for c in parts] == list(notes.values())
+        for part, row in zip(parts, notes, strict=True):
+            assert part.locator.sheet_name == "交接" and part.locator.row == row
+            assert part.locator.cell_range == f"A{row}:H{row}" and part.locator.table_id is None
+            assert not part.cells and not part.headers and not part.footnotes
+            assert all(value not in part.model_dump_json() for value in ("盘点表", "库存", "K37", "K38", "SUM", "待核对"))
+
+
+@pytest.mark.parametrize("span,value", [
+    (None, "未合并单元格。"),
+    ("A4:B4", "只合并了部分列。"),
+    ("A4:C5", "合并到下一行。"),
+    ("A4:C4", 120),
+    ("A4:C4", "120.00"),
+    ("A4:C4", "=SUM(B2:C2)"),
+    ("A4:C4", " =SUM(B2:C2)"),
+])
+def test_formula_sheet_rejects_mixed_or_non_prose_sections(span, value):
+    from openpyxl import Workbook
+
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["批次", "单价", "金额"])
+    sheet.append(["K9", 60, "=B2*2"])
+    sheet["A4"] = value
+    if span:
+        sheet.merge_cells(span)
+    sheet["A7"] = "本批次结果如下。"
+    sheet.merge_cells("A7:C7")
+    sheet["B8"] = 120
+    data = package_bytes(book)
+    parsed = parse_document(source(data, "amounts.xlsx"), data)
+    assert parsed.needs_review and not parsed.blocks
+    assert parsed.warnings == ("unverified_formula:Sheet",)
+
+
+def test_array_formula_range_cannot_supply_a_merged_note():
+    from openpyxl import Workbook
+    from openpyxl.worksheet.formula import ArrayFormula
+
+    book = Workbook()
+    sheet = book.active
+    sheet["A1"] = ArrayFormula("A1:A4", "=D1:D4")
+    sheet["A4"] = "结果待复核。"
+    sheet.merge_cells("A4:C4")
+    data = package_bytes(book)
+    parsed = parse_document(source(data, "array.xlsx"), data)
+    assert parsed.needs_review and not parsed.blocks
+    assert parsed.warnings == ("unverified_formula:Sheet",)
+
+
+def test_merged_notes_on_formula_sheet_have_a_text_budget():
+    from openpyxl import Workbook
+
+    book = Workbook()
+    sheet = book.active
+    sheet["A1"] = "=1+1"
+    for i in range(3, 66):
+        sheet[f"A{i}"] = "字" * 32_000
+        sheet.merge_cells(f"A{i}:B{i}")
+    data = package_bytes(book)
+    with pytest.raises(ValueError):
+        parse_document(source(data, "oversized.xlsx"), data)
+
+
 def test_pdf_footnote_on_next_page_survives_printed_page_numbers():
     from rag_app.core.chunking import chunks
 
