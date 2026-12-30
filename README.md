@@ -68,6 +68,8 @@ The smoke check exercises Redis, a current answer, a stale source refusal, acces
 
 ### Data and verification
 
+See [measured results and limitations](docs/results.md) for the stage-by-stage study and [architecture](docs/architecture.md) for access and evidence boundaries. The frozen evaluation used a different reranking setting from the demo. Its results apply only to the recorded revision.
+
 - [Startup, identities and publication](docs/demo.md) · [PostgreSQL and GraphQL](docs/postgres.md) · [Browser and Lighthouse](docs/browser.md)
 - [Synthetic sources](docs/corpus.md) · [Frozen experiments](docs/experiments.md) · [Scoring and annotation](docs/scoring.md) · [Evidence mapping](docs/evidence.md)
 - [Streaming and failure injection](docs/streaming.md) · [Original baseline](docs/audit/BASELINE.md) · [Requirements](docs/audit/REQUIREMENTS_MATRIX.md)

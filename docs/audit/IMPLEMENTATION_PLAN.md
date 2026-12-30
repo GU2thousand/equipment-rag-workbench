@@ -1,18 +1,20 @@
 # Extend the equipment workbench with CivicKB
 
-One feature PR targets `main`. The baseline precedes every change. Evidence mapping and new data can proceed separately. Shared types precede parsing, query, eligibility, retrieval and verification. Only the coordinator integrates those outputs. The API and database share a typed document identity. The UI consumes the API. Freeze the cases before tuning on development questions. Freeze the configuration before running the held-out split.
+This feature targets `main`. The coordinator integrated the parallel work after freezing the equipment baseline. The API and database share a typed document identity. We locked the cases before development runs and the configuration before the held-out run. [Results](../results.md) describe the tested versions and open questions.
 
-## Ordered work
+## Completed local stages and release gate
+
+A check marks an executed stage. The [matrix](REQUIREMENTS_MATRIX.md) gives individual outcomes, including partial results.
 
 - [x] M0. Compare code, inventory the public routes, run the original suites and replay archived controls. Record the equipment profile in `config`.
-- [ ] M1. Map versioned evidence in `evaluation`. Test ambiguous and changed sources. Keep historical inputs, outputs and review records local.
-- [ ] M2 to M6. Add shared contracts and domain profiles in `backend/rag_app`. Exercise each stage and the full request. Check both time and authorization again at citation.
-- [ ] M7. Reproduce selection loss, version contamination and missing safety steps. Test independent synthetic cases. Recheck private evidence separately.
-- [ ] M8 and M9. Build an original corpus, lock the family split and record provenance. Keep answers outside the query process.
-- [ ] M10. Run the same questions at every stage. Preserve failed and incomplete rows, rank traces and paired changes. Report any regression.
-- [ ] M11 and M12. Verify migration replay, actual SQL counts, Redis fault isolation and a production Next.js build. Validate the protected API and streamed body with different identities.
-- [ ] M13. Run independent source and runtime checks, including clean installation, desktop and mobile journeys, and fault injection. Reproduce findings before repair and rerun after repair.
-- [ ] M14. Review the staged file list, check licenses and scan for private input. Push only the feature branch. Check the pull request head and every required job. Leave merge to the repository owner.
+- [x] M1. Map versioned evidence in `evaluation`. Test ambiguous and changed sources. Keep historical inputs, outputs and review records local.
+- [x] M2 to M6. Add shared contracts and domain profiles in `backend/rag_app`. Exercise each stage and the full request. Check both time and authorization again at citation.
+- [x] M7. Reproduce selection loss, version contamination and missing safety steps. Test independent synthetic cases. Recheck private evidence separately.
+- [x] M8 and M9. Build an original corpus, lock the family split and record provenance. Keep answers outside the query process.
+- [x] M10. Run the same questions at every stage. Preserve failed and incomplete rows, rank traces and paired changes. Report any regression.
+- [x] M11 and M12. Verify migration replay, actual SQL counts, Redis fault isolation and a production Next.js build. Validate the protected API and streamed body with different identities.
+- [x] M13. Run independent source and runtime checks, including clean installation, desktop and mobile journeys, and fault injection. Reproduce findings before repair and rerun after repair.
+- M14. Check the staged file list, licenses and private input before pushing only the feature branch. The PR and its Actions runs record hosted results for each revision. The owner decides whether to merge.
 
 ## Decision criteria
 
