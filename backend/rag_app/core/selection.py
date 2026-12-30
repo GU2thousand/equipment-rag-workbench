@@ -204,23 +204,36 @@ def compact_table(members: tuple[Chunk, ...]) -> str | None:
     """Print shared headers and notes once when the originals account for every child."""
     headers = [c for c in members if _table_header(c)]
     rows = [c for c in members if c.cells]
-    if len(headers) != 1 or not rows:
+    if len(headers) > 1 or not rows:
         return None
-    header = headers[0]
-    if not header.parent_id or header.text != " | ".join(header.headers):
+    source = headers[0] if headers else rows[0]
+    at = source.locator
+    heading = " | ".join(source.headers)
+    if not source.parent_id or not at.table_id or not heading:
+        return None
+    if headers and source.text != heading:
+        return None
+    if not headers and at.page_range and at.page_range != (at.page_number, at.page_number):
         return None
     for member in members:
-        if not member.original_text or _parent_key(member) != _parent_key(header):
+        loc = member.locator
+        if (not member.original_text or _parent_key(member) != _parent_key(source)
+                or loc.sheet_name != at.sheet_name or loc.slide_number != at.slide_number
+                or loc.page_range != at.page_range or member.table_title != source.table_title):
+            return None
+        if not headers and (loc.page_number != at.page_number or member.char_range != (0, len(member.original_text))):
             return None
         if not member.cells and member.text != member.original_text:
             return None
     notes = tuple(c.text for c in members if not c.headers and not c.cells)
     for row in rows:
-        if (row.headers != header.headers or row.units != header.units or row.footnotes != notes
-                or len(row.cells) != len(header.headers) or row.original_text != " | ".join(row.cells)
-                or row.text != "\n".join((header.text, row.original_text, *notes))):
+        if (row.headers != source.headers or row.units != source.units or row.footnotes != notes
+                or (not headers and row.printed_header != heading)
+                or len(row.cells) != len(source.headers) or row.original_text != " | ".join(row.cells)
+                or row.text != "\n".join((heading, row.original_text, *notes))):
             return None
-    return "\n".join((header.text, *(row.original_text for row in rows), *notes))
+    title = (source.table_title,) if not headers and source.table_title else ()
+    return "\n".join((*title, heading, *(row.original_text for row in rows), *notes))
 
 
 def _expansions(chunk: Chunk, family: list[Chunk], options: Options) -> Iterator[tuple[Chunk, ...]]:
@@ -309,9 +322,11 @@ def select_context(
                 if options.selection == "coverage":
                     represented = covered.union(*(labels[c.chunk_id] for c in expansion))
                     room -= _reserve(ordered[i + 1:], limit - len(selected) - 1, labels, represented)
-                if len(parent) > room:
-                    parent = compact_table(expansion)
-                if parent is not None and len(parent) <= room:
+                if len(parent) > room or (chunk.locator.table_id and not any(_table_header(c) for c in expansion)):
+                    compact = compact_table(expansion)
+                    if compact is not None and len(compact) <= room:
+                        parent = compact
+                if len(parent) <= room:
                     text, members = parent, expansion
                     break
         for member in members or (chunk,):

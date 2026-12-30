@@ -78,6 +78,17 @@ def test_an_inherited_header_cannot_be_reinserted_into_a_verified_quote():
     assert not verify_answer(answer, result.plan, result.retrieval.context, (source.document,), today=TODAY).verified
 
 
+def test_pinned_row_cannot_get_a_unit_from_metadata_alone():
+    source = sheet(SHORT, "380")
+    bench = Workbench((source,), today=TODAY, options=Options(mode="bm25"))
+    result = bench.ask(Query(question="T51-Pro的额定电压是多少？", domain="equipment", page_number=2))
+    item, = result.retrieval.context
+    forged = item.chunk.model_copy(update={"repeated_units": ("", "V", "kg")})
+    context = (item.model_copy(update={"chunk": forged}),)
+    answer = generate(result.plan, context, (source.document,), Options(), today=TODAY)
+    assert answer.status == "refused" and not answer.claims
+
+
 def single_page():
     source = parse_document(document(HTML, "civic"), HTML)
     request = Query(question="受理期限")
@@ -86,11 +97,12 @@ def single_page():
 
 
 @pytest.mark.parametrize("lead", [0, 1, 2])
-def test_single_page_parent_fits_one_copy_of_each_line_in_any_hit_order(lead):
+@pytest.mark.parametrize("budget", [42, 6000])
+def test_single_page_parent_fits_one_copy_of_each_line_in_any_hit_order(lead, budget):
     pieces, plan = single_page()
     pieces = tuple(c.model_copy(update={"parent_text": "其他页内容"}) for c in pieces)
     hits = tuple(Hit(chunk=c, score=1) for c in (*pieces[lead:], *pieces[:lead]))
-    context, excluded = select_context(hits, plan, Options(max_chars=42), chunks=pieces)
+    context, excluded = select_context(hits, plan, Options(max_chars=budget), chunks=pieces)
     item, = context
     assert item.text == PARENT
     assert [c.original_text for c in item.members] == ["换领 | 5", "补领 | 8", "注：逾期不予受理。"]
@@ -102,5 +114,31 @@ def test_single_page_compaction_never_imports_rejected_rows():
     hits = tuple(Hit(chunk=c, score=1, rerank_score=score) for c, score in zip(pieces, (1, 0, 1), strict=True))
     context, _ = select_context(hits, plan, Options(max_chars=42, threshold=.5), chunks=pieces)
     item, = context
-    assert "换领 | 5" in item.text and "补领" not in item.text
+    assert item.text == PARENT.replace("\n补领 | 8", "")
     assert {c.block_id for c in item.members} == {pieces[0].block_id, pieces[-1].block_id}
+
+
+def test_single_page_claims_require_matching_title_headers_rows_and_note_origins():
+    pieces, plan = single_page()
+    plan = plan.model_copy(update={"required": ("期限",)})
+    context, _ = select_context((Hit(chunk=pieces[0], score=1),), plan, Options(max_chars=42), chunks=pieces)
+    item, = context
+    first, second, note = item.members
+    answer = generate(plan, context, (first.document,), Options(), today=TODAY)
+    assert answer.verified
+    assert {(c.chunk_id, c.value) for c in answer.claims} == {
+        (first.chunk_id, "5"), (second.chunk_id, "8"), (note.chunk_id, "注：逾期不予受理。"),
+    }
+    for change in (
+        {"table_title": "表2 承诺期限"},
+        {"printed_header": "业务 | 期限（小时）"},
+        {"char_range": None},
+        {"original_text": "补领 | 3"},
+        {"footnotes": ()},
+        {"locator": second.locator.model_copy(update={"table_id": "other"})},
+        {"locator": second.locator.model_copy(update={"page_number": 2})},
+        {"locator": second.locator.model_copy(update={"sheet_name": "另一张表"})},
+    ):
+        altered = item.model_copy(update={"members": (first, second.model_copy(update=change), note)})
+        rejected = generate(plan, (altered,), (first.document,), Options(), today=TODAY)
+        assert rejected.status == "refused" and not rejected.claims, change

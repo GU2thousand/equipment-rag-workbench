@@ -140,6 +140,8 @@ class Chunk(_Model):
     cells: tuple[str, ...] = ()
     units: tuple[str, ...] = ()
     repeated_units: tuple[str, ...] = ()
+    printed_header: str | None = None
+    table_title: str = ""
     original_text: str = ""
     normalized_text: str = ""
     char_range: Annotated[tuple[_Index, _Index], AfterValidator(_ordered)] | None = None

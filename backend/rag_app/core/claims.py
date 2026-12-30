@@ -174,6 +174,13 @@ def origins(plan: Plan, context: tuple[Evidence, ...], allowed: tuple[Document, 
 
 
 def _row_quote(chunk: Chunk) -> str:
+    if chunk.char_range is not None or chunk.printed_header is not None:
+        header = " | ".join(chunk.headers)
+        row = " | ".join(chunk.cells)
+        if (chunk.original_text != row or chunk.char_range != (0, len(row))
+                or chunk.text != "\n".join((header, row, *chunk.footnotes))):
+            return ""
+        return f"{header}\n{row}" if header == chunk.printed_header else row
     lines = chunk.text.splitlines(keepends=True)
     for header, row in pairwise(lines):
         labels = tuple(re.split(r"\s*(?:\||\t)\s*", header.strip().strip("|").strip()))
@@ -250,8 +257,13 @@ def with_unit_headers(claims: list[Claim], sources: tuple[Origin, ...]) -> tuple
             if _column(label, unit, value) != (claim.attribute, claim.value, claim.unit):
                 continue
             if not candidates:
+                if row.chunk.char_range is None:
+                    continue
+                printed = (row.chunk.printed_header or "").split(" | ")
                 printed_units = row.chunk.repeated_units
-                if row.chunk.char_range is not None and (i >= len(printed_units) or printed_units[i] != unit):
+                if (len(printed) != len(row.chunk.headers) or i >= len(printed_units)
+                        or printed_units[i] != unit
+                        or _column(printed[i], "", value) != (claim.attribute, claim.value, claim.unit)):
                     return ()
                 continue
             for origin in candidates:
