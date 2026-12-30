@@ -8,7 +8,7 @@ from itertools import product
 from time import monotonic
 
 from ..source_claims import normalized
-from .calculations import APPLICANT_TERM, CalculationError, Calendar, compute
+from .calculations import APPLICANT_TERM, CalculationError, Calendar, check_applicant, compute
 from .claims import (
     EQUIPMENT_UNITS,
     Origin,
@@ -30,6 +30,7 @@ from .dictionaries import (
     PAYMENT_FIELDS,
     ROWS,
     aliases,
+    payment_body,
     payment_field,
 )
 from .eligibility import valid_on
@@ -258,6 +259,7 @@ def _active_on(period: re.Match, day: date) -> bool:
 def _policy_terms(claims: list[Claim], required: set[str], plan: Plan) -> tuple[list[Claim], set[str]]:
     calculation = "calculation" in plan.intents
     applicant = plan.query.applicable_object
+    payment = "补贴" in required or not required.isdisjoint(PAYMENT_FIELDS)
     show_rule = calculation or asks_subsidy_rule(plan.query.question)
     active = []
     conditions = set()
@@ -267,7 +269,7 @@ def _policy_terms(claims: list[Claim], required: set[str], plan: Plan) -> tuple[
             active.append(claim)
             continue
         text = re.sub(r"\s+", "", normalized(claim.original_quote)).rstrip("。.")
-        if not show_rule and re.search(r"补[贴助](?:金额)?按核定.+%计算", text):
+        if payment and not show_rule and _PAYMENT_TERM.search(text):
             continue
         if field := payment_field(text):
             claim = claim.model_copy(update={"attribute": field})
@@ -281,7 +283,7 @@ def _policy_terms(claims: list[Claim], required: set[str], plan: Plan) -> tuple[
             conditions.add(claim.claim_id)
         elif periods := list(_PERIOD.finditer(text)):
             standalone = len(periods) == 1 and _PERIOD_SUBJECT.fullmatch(_PERIOD.sub("", text))
-            if standalone and re.search("补贴|补助", text) and "补贴" not in required:
+            if standalone and not payment and re.search("补贴|补助", text):
                 continue
             if not all(_active_on(period, claim.effective_date) for period in periods):
                 if standalone or (calculation and APPLICANT_TERM.search(text)):
@@ -290,6 +292,8 @@ def _policy_terms(claims: list[Claim], required: set[str], plan: Plan) -> tuple[
             if standalone:
                 conditions.add(claim.claim_id)
         if calculation and (APPLICANT_TERM.search(text) or ("补贴" in required and _PAYMENT_TERM.search(text))):
+            conditions.add(claim.claim_id)
+        if payment and not calculation and check_applicant(plan, text.removeprefix("注:")):
             conditions.add(claim.claim_id)
         active.append(claim)
     return [c for c in active if (c.document_id, c.effective_date) not in inactive], conditions
@@ -442,6 +446,9 @@ def _readings(claim: Claim, plan: Plan) -> Iterator[tuple[str, str, tuple]]:
     field = _TERMS[plan.query.domain].get(claim.attribute, claim.attribute)
     if plan.query.domain == "civic" and (claim.support == "extractive" or (field == "费用" and claim.unit)):
         text = re.sub(r"\s+", "", normalized(claim.original_quote))
+        if field in PAYMENT_FIELDS:
+            yield field, "", (payment_body(text.rstrip("。.")),)
+            return
         fees = _FEE.findall(text) if claim.support == "extractive" else []
         if not fees and field == "费用" and claim.unit in {"元", "万元", "块钱", "人民币元"}:
             fees.append(("", claim.value, claim.unit))
@@ -654,7 +661,10 @@ def verify_answer(
         return _stop("UNSUPPORTED")
     sources = origins(plan, context, allowed, today)
     lookup = {(s.citation_id, s.chunk.chunk_id, s.day): s for s in sources}
-    expected = {c.claim_id: c for c in _select(plan, sources)}
+    try:
+        expected = {c.claim_id: c for c in _select(plan, sources)}
+    except CalculationError as exc:
+        return _stop(str(exc))
     for c in claims:
         source = lookup.get((c.citation_id, c.chunk_id, c.effective_date))
         if not source or source.chunk.document.document_id != c.document_id:

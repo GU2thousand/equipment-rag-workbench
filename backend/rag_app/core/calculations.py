@@ -136,6 +136,16 @@ def _rule_text(plan: Plan, claim: Claim) -> str:
     return text
 
 
+def check_applicant(plan: Plan, text: str) -> bool:
+    only, excluded = _ONLY.fullmatch(text), _EXCLUDED.fullmatch(text)
+    if not (only or excluded):
+        return False
+    applicant = _applicant(plan)
+    if (only and applicant != _APPLICANTS[only[1]]) or (excluded and applicant == _APPLICANTS[excluded[1]]):
+        raise CalculationError("UNCOVERED")
+    return True
+
+
 def _check_conditions(plan: Plan, terms: list[tuple[Claim, str]], rule: re.Match, amount: str | None) -> None:
     for claim, text in terms:
         if claim.support == "extractive" and (_SUBSIDY.fullmatch(text) or _DEADLINE.fullmatch(text)):
@@ -154,11 +164,7 @@ def _check_conditions(plan: Plan, terms: list[tuple[Claim, str]], rule: re.Match
             if not _in_period(plan.query.as_of or claim.effective_date, period):
                 raise CalculationError("UNCOVERED")
             continue
-        only, excluded = _ONLY.fullmatch(text), _EXCLUDED.fullmatch(text)
-        if only or excluded:
-            applicant = _applicant(plan)
-            if (only and applicant != _APPLICANTS[only[1]]) or (excluded and applicant == _APPLICANTS[excluded[1]]):
-                raise CalculationError("UNCOVERED")
+        if check_applicant(plan, text):
             continue
         if amount is not None and (threshold := _THRESHOLD.fullmatch(text)):
             denied = bool(threshold["denied"])

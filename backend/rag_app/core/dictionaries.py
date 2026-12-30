@@ -44,8 +44,12 @@ PAYMENT_FIELDS = {
 }
 
 
+def payment_body(text: str) -> str:
+    return re.sub(r"^(?:本|该)?补[贴助](?:款|资金)?", "", text)
+
+
 def payment_field(text: str) -> str | None:
-    body = re.sub(r"^(?:本|该)?补[贴助](?:款|资金)?", "", text)
+    body = payment_body(text)
     return next((key for key, (_, fact) in PAYMENT_FIELDS.items() if fact.fullmatch(body)), None)
 
 

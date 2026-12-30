@@ -29,7 +29,7 @@ def ask(question, policy=RULE + TERM, *, service="古树养护", calendar=None):
 
 def stopped(result, reason="UNCOVERED"):
     answer = result.answer
-    status = "clarify" if reason == "MISSING_PARAMETER" else "refused"
+    status = "clarify" if reason in {"MISSING_PARAMETER", "MISSING_OBJECT"} else "refused"
     assert (answer.status, answer.reason_code) == (status, reason)
     assert not (answer.verified or answer.claims or answer.citations or answer.calculations)
 
@@ -54,6 +54,52 @@ def test_payment_details_require_the_matching_field(question, evidence):
     assert result.answer.verified and not result.answer.calculations
     assert [claim.original_quote for claim in result.answer.claims] == [evidence]
     assert result.answer.claims[0].attribute in result.plan.required
+
+
+@pytest.mark.parametrize(("question", "fact"), [
+    ("补助打到哪个账户", ACCOUNT),
+    ("补助发给谁", RECIPIENT),
+    ("补助如何拨付", CHANNEL),
+    ("补助何时到账", TIMING),
+    ("补助何时发放", ISSUE),
+    ("补助分几次发放", "补助分两次发放。"),
+])
+def test_payment_dates_apply_to_specific_details_inside_a_current_policy(question, fact):
+    current = "本补助自2026年1月1日至2026年6月8日。"
+    assert ask(question, current + RULE + fact).answer.verified
+    for inactive in ("本补助自2026年1月1日至2026年6月7日。", "补贴有效期自2026年6月9日起。"):
+        stopped(ask(question, inactive + RULE + fact))
+        assert ask("受理后几个工作日办结", inactive + RULE + TERM).answer.verified
+
+
+@pytest.mark.parametrize(("field", "left", "right"), [
+    ("发放方式", CHANNEL, "发放方式为现金。"),
+    ("到账时间", "到账时间为办结后3个工作日。", "到账时间为办结后7个工作日。"),
+    ("收款人", RECIPIENT, "收款人为申请单位。"),
+    ("发放账户", ACCOUNT, "收款账户为申请人的银行账户。"),
+    ("发放时间", ISSUE, "补助于审批通过后七日内发放。"),
+    ("发放频次", "补贴分三次发放。", "补贴按季发放。"),
+])
+def test_same_period_incompatible_payment_instructions_cannot_both_be_verified(field, left, right):
+    question = "补助的" + field + "是什么"
+    assert ask(question, left + left).answer.verified
+    stopped(ask(question, left + right), "CONFLICT")
+
+
+@pytest.mark.parametrize("restriction", ["申请人须为企业。", "本补助仅限企业。", "个人不予补贴。"])
+def test_payment_channel_preserves_applicant_restrictions(restriction):
+    question = "申请时，补助的发放方式是什么"
+    result = ask("企业" + question, restriction + CHANNEL)
+    assert result.answer.verified
+    assert {c.original_quote for c in result.answer.claims} == {restriction, CHANNEL}
+    stopped(ask("个人" + question, restriction + CHANNEL))
+    stopped(ask(question, restriction + CHANNEL), "MISSING_OBJECT")
+
+
+def test_ceiling_does_not_prove_an_application_requirement():
+    cap = "补助最高不超过800元。"
+    assert ask("补助封顶金额是多少", cap).answer.verified
+    stopped(ask("补助申请需要预约面谈吗", cap))
 
 
 def test_combined_question_requires_both_the_rule_and_the_account():
