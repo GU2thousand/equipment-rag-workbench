@@ -22,6 +22,7 @@ from .claims import (
 from .dictionaries import ATTRIBUTES, ROWS, aliases
 from .eligibility import valid_on
 from .models import Answer, Chunk, Claim, Document, Evidence, Options, Plan
+from .provider import StreamAdapter
 
 SemanticVerifier = Callable[[Claim, Chunk, Plan], bool]
 
@@ -323,12 +324,11 @@ def _coverage(plan: Plan, claims: tuple[Claim, ...], sources: tuple[Origin, ...]
     return None
 
 
-def _draft(plan: Plan, sources: tuple[Origin, ...], options: Options, calendar: Calendar | None) -> Answer:
-    claims = _select(plan, sources)
+def _draft(plan: Plan, claims: tuple[Claim, ...], verify: bool, calendar: Calendar | None) -> Answer:
     if not claims:
         return _stop("UNCOVERED")
     calculations = ()
-    if options.verify and "calculation" in plan.intents:
+    if verify and "calculation" in plan.intents:
         result, trace = compute(plan, claims, calendar)
         claims += (result,)
         calculations = (trace,)
@@ -345,18 +345,26 @@ def _provider(call: Callable, *args):
         raise RuntimeError("provider failed") from error
 
 
+def _provider_plan(plan: Plan) -> Plan:
+    query = plan.query.model_copy(update={"history": ()})
+    return plan.model_copy(update={"query": query, "variants": (query.question,)}, deep=True)
+
+
+def _provider_chunk(chunk: Chunk) -> Chunk:
+    doc = chunk.document.model_copy(update={"roles": (), "departments": (), "owner": None})
+    return chunk.model_copy(update={
+        "document": doc, "parent_text": "", "search_text": "", "normalized_text": "",
+        "original_text": chunk.original_text if chunk.original_text in chunk.text else chunk.text,
+    }, deep=True)
+
+
 def _injected(generator, plan: Plan, sources: tuple[Origin, ...]) -> Answer:
     """Give an explicit provider only sanitized evidence, never retrieval sidecars or history."""
-    query = plan.query.model_copy(update={"history": ()})
-    safe = plan.model_copy(update={"query": query, "variants": (query.question,)}, deep=True)
-    context = []
-    for source in sources:
-        chunk = source.chunk.model_copy(update={
-            "parent_text": "", "search_text": "", "normalized_text": "", "original_text": source.chunk.text,
-        })
-        context.append(Evidence(citation_id=source.citation_id, chunk=chunk, text=chunk.text))
+    safe = _provider_plan(plan)
     if callable(generator):
-        output = _provider(generator, safe, tuple(context))
+        context = tuple(Evidence(citation_id=s.citation_id, chunk=_provider_chunk(s.chunk), text=s.chunk.text)
+                        for s in sources)
+        output = _provider(generator, safe, context)
     elif callable(getattr(generator, "generate", None)):
         from ..answering import COMMON_SYSTEM
 
@@ -365,7 +373,7 @@ def _injected(generator, plan: Plan, sources: tuple[Origin, ...]) -> Answer:
             "保留原文的条件、例外和处理顺序。返回引用的 claims 原对象和 reason_code，回答成功时为 OK。"
             "不得自行执行计算。"
         )
-        data = {"question": query.question, "claims": [c.model_dump(mode="json") for c in _select(safe, sources)]}
+        data = {"question": safe.query.question, "claims": [c.model_dump(mode="json") for c in _select(safe, sources)]}
         output = _provider(generator.generate, [
             {"role": "system", "content": prompt},
             {"role": "user", "content": json.dumps(data, ensure_ascii=False)},
@@ -383,11 +391,13 @@ def _injected(generator, plan: Plan, sources: tuple[Origin, ...]) -> Answer:
 def generate(
     plan: Plan, context: tuple[Evidence, ...], allowed: tuple[Document, ...], options: Options, *,
     today: date, disposition: str | None = None, calendar: Calendar | None = None, generator=None,
-    timings_ms: dict[str, float] | None = None,
+    verifier: SemanticVerifier | None = None, timings_ms: dict[str, float] | None = None,
 ) -> Answer:
+    provider_usage: dict[str, int] = {}
+
     def finish(result: Answer) -> Answer:
         if generator is not None:
-            return result
+            return result.model_copy(update={"usage": provider_usage})
         usage = {"model": "extractive-v1", "cost": 0, "input_chars": sum(len(e.text) for e in context),
                  "output_chars": len(result.answer)}
         return result.model_copy(update={"usage": usage})
@@ -396,15 +406,22 @@ def generate(
         return finish(_stop(plan.clarify))
     if plan.entities.get("unmatched_source"):
         return finish(_stop("UNCOVERED"))
-    if disposition and options.verify:
+    verify = options.verify or generator is not None or verifier is not None
+    if disposition and verify:
         return finish(_stop(disposition))
     sources = origins(plan, context, allowed, today,
-                      check_dates=options.verify or options.version_filter or generator is not None)
+                      check_dates=verify or options.version_filter)
     if not sources:
         return finish(_stop("UNCOVERED"))
     start = monotonic()
     try:
-        draft = _draft(plan, sources, options, calendar) if generator is None else _injected(generator, plan, sources)
+        if generator is None or isinstance(generator, StreamAdapter):
+            claims = _select(plan, sources)
+            if generator is not None and claims:
+                claims = _provider(generator.select, plan.query.question, claims, timings_ms, provider_usage)
+            draft = _draft(plan, claims, verify, calendar)
+        else:
+            draft = _injected(generator, plan, sources)
     except CalculationError as exc:
         return finish(_stop(str(exc)))
     except TimeoutError:
@@ -414,9 +431,9 @@ def generate(
     finally:
         if timings_ms is not None:
             timings_ms["generate"] = (monotonic() - start) * 1000
-    if options.verify or generator is not None:
+    if verify:
         start = monotonic()
-        draft = verify_answer(draft, plan, context, allowed, today=today, calendar=calendar)
+        draft = verify_answer(draft, plan, context, allowed, today=today, calendar=calendar, verifier=verifier)
         if timings_ms is not None:
             timings_ms["verify"] = (monotonic() - start) * 1000
     return finish(draft)
@@ -474,9 +491,13 @@ def verify_answer(
         elif extracted != claims or answer.calculations:
             return _stop("UNSUPPORTED")
         if verifier is not None:
+            safe = _provider_plan(plan)
             for claim in claims:
                 source = lookup[claim.citation_id, claim.chunk_id, claim.effective_date]
-                if _provider(verifier, claim, source.chunk, plan) is not True:
+                supported_claim = _provider(verifier, claim.model_copy(deep=True), _provider_chunk(source.chunk), safe)
+                if type(supported_claim) is not bool:
+                    return _stop("VERIFICATION_FAILED")
+                if not supported_claim:
                     return _stop("UNSUPPORTED")
     except CalculationError as exc:
         return _stop(str(exc))

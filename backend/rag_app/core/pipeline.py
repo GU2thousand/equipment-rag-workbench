@@ -8,7 +8,7 @@ from threading import BoundedSemaphore
 from time import monotonic
 from uuid import uuid4
 
-from .answer import generate
+from .answer import SemanticVerifier, generate
 from .calculations import Calendar
 from .chunking import chunks
 from .eligibility import disposition, eligible, visible
@@ -91,6 +91,7 @@ class Workbench:
         self, parsed: tuple[Parsed, ...], *, options: Options = _DEFAULT_OPTIONS, today: date | None = None,
         calendar: Calendar | None = None, embedder: Embedder | None = None,
         vector_store: VectorStore | None = None, ranker: Ranker | None = None, generator=None,
+        verifier: SemanticVerifier | None = None,
         rewriter: Callable[[str], str] | None = None,
     ):
         self.options = options
@@ -102,6 +103,7 @@ class Workbench:
         self._calendar = calendar
         self._ranker = ranker
         self._generator = generator
+        self._verifier = verifier
         self._rewriter = rewriter
 
     def _load(self, parsed: tuple[Parsed, ...]) -> None:
@@ -163,7 +165,7 @@ class Workbench:
                 result = generate(
                     plan, retrieval.context, allowed, self.options.model_copy(update={"version_filter": True}),
                     today=day, disposition=reason, calendar=self._calendar, generator=self._generator,
-                    timings_ms=stages,
+                    verifier=self._verifier, timings_ms=stages,
                 )
                 return result, stages
 

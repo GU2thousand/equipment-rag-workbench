@@ -18,6 +18,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import MutableHeaders, UploadFile
 
+from .answer import SemanticVerifier
 from .cache import CivicCache
 from .calculations import Calendar
 from .catalog import Catalog, Snapshot, pending, submission
@@ -217,6 +218,7 @@ def create_app(
     summary: dict | None = None,
     vision_provider: VisionProvider | None = None,
     generator=None,
+    verifier: SemanticVerifier | None = None,
     ranker=None,
     embedder=None,
     rewriter=None,
@@ -236,6 +238,7 @@ def create_app(
         today,
         calendar,
         generator=generator,
+        verifier=verifier,
         ranker=ranker,
         embedder=embedder,
         rewriter=rewriter,
