@@ -8,7 +8,7 @@ from itertools import product
 from time import monotonic
 
 from ..source_claims import normalized
-from .calculations import CalculationError, Calendar, compute
+from .calculations import APPLICANT_TERM, CalculationError, Calendar, compute
 from .claims import (
     EQUIPMENT_UNITS,
     Origin,
@@ -92,7 +92,8 @@ _PERIOD_SUBJECT = re.compile(
 _ADJUSTMENT = re.compile(
     r"(?:暂停|中止|停止)(?:办理|计时|计入|计算|计数)|顺延|重新计时|"
     r"(?:计时|办理|受理|期限|日期)(?:暂停|中止|延期|延长)|"
-    r"(?:期间|时间|补正|审核|复核|公示).{0,12}不予?计(?:入|算在内)"
+    r"(?:期间|时间|补正|审核|复核|公示|\d日|[-./]\d{1,2}).{0,12}不予?计(?:入|算在内)|"
+    r"不予?计入(?:工作日|办理时限|办理期限)"
 )
 _PAYMENT_TERM = re.compile(
     r"(?:核定(?:金额|费用|支出|成本)|最低|最高|起付|上限|下限|封顶).{0,14}\d(?:万)?元|"
@@ -105,9 +106,6 @@ _BACKGROUND = re.compile(
 )
 _APPLICANTS = aliases(OBJECTS)
 _APPLICANT = "|".join(sorted(_APPLICANTS, key=len, reverse=True))
-_APPLICANT_TERM = re.compile(
-    rf"仅适用于|申请人(?:(?:须|应|必须|需)为|限)|适用对象[:为](?!不限)|^限(?:为|于)?(?:{_APPLICANT})"
-)
 _FEE = re.compile(
     rf"({_APPLICANT})?(?:申请|办理)?(?<!核定)(?:费用|手续费|收费标准)(?:统一)?[:为是]?(?:人民币)?"
     r"(\d+(?:\.\d+)?)(万元|元|块钱)"
@@ -264,16 +262,13 @@ def _policy_terms(claims: list[Claim], required: set[str], plan: Plan) -> tuple[
             if standalone and re.search("补贴|补助", text) and "补贴" not in required:
                 continue
             if not all(_active_on(period, claim.effective_date) for period in periods):
-                if standalone:
+                if standalone or (calculation and APPLICANT_TERM.search(text)):
                     inactive.add((claim.document_id, claim.effective_date))
                 continue
             if standalone:
                 conditions.add(claim.claim_id)
-        if calculation:
-            if applicant and text.count(":") > 1:
-                text = re.sub(rf"适用对象:{re.escape(applicant)}(?=[,;|]|$)", "", text)
-            if _APPLICANT_TERM.search(text) or ("补贴" in required and _PAYMENT_TERM.search(text)):
-                conditions.add(claim.claim_id)
+        if calculation and (APPLICANT_TERM.search(text) or ("补贴" in required and _PAYMENT_TERM.search(text))):
+            conditions.add(claim.claim_id)
         active.append(claim)
     return [c for c in active if (c.document_id, c.effective_date) not in inactive], conditions
 
@@ -392,12 +387,14 @@ def _procedure_complete(plan: Plan, claims: tuple[Claim, ...]) -> bool:
         if not same_device(first, quote):
             return False
         for warning in _PROHIBIT.finditer(quote):
-            actor = re.split(r"[，,。！？；;：:]", quote[:warning.start()])[-1].strip()
-            if actor and not actor.endswith(("时", "前", "后", "下")) and actor not in first:
+            clauses = re.split(r"[，,。！？；;：:]", quote[:warning.start()])
+            subjects = [_hazard_subject(clause) for clause in clauses]
+            actor = clauses[-1].strip()
+            if not actor.endswith(("时", "前", "后", "下")):
+                subjects.append(actor)
+            subjects.extend(target[1] for target in _RUN_OBJECT.finditer(quote, warning.end()))
+            if any(name not in first and not re.fullmatch(r"[该本]?(?:设备|机器|装置)", name) for name in subjects):
                 return False
-            for target in _RUN_OBJECT.finditer(quote, warning.end()):
-                if target[1] not in first and not re.fullmatch(r"[该本]?(?:设备|机器|装置)", target[1]):
-                    return False
     text = "\n".join(c.text for c in claims)
     if _NEGATED_STOP.search(text):
         return False

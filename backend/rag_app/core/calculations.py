@@ -26,10 +26,10 @@ _SUBSIDY = re.compile(
 _DEADLINE = re.compile(
     r"受理后(?P<days>\d{1,3})个?工作日(?:内)?办结,受理(?:当)?日不计入[。.]?"
 )
-_DATE = r"(\d{4})[-年/](\d{1,2})[-月/](\d{1,2})日?"
+_DATE = r"(\d{4})[-年/.](\d{1,2})[-月/.](\d{1,2})日?"
 _PERIOD = re.compile(
     rf"(?:(?:本|该|以下)?(?:补贴|补助|办法|政策))?(?:仅?适用于|有效期为)?自?{_DATE}"
-    rf"(?:[至到]{_DATE}(?:止|期间)?|起(?:执行|施行|实施|生效)?)"
+    rf"(?:起?[至到]{_DATE}(?:止|期间)?|起?(?:执行|施行|实施|生效)|起)"
 )
 _DENIED = r"(?:不予受理|不予补贴|不予补助|不享受补贴|不得申请)"
 _COMPARISONS = {
@@ -44,8 +44,17 @@ _THRESHOLD = re.compile(
 )
 _APPLICANTS = aliases(OBJECTS)
 _SUBJECT = "|".join(map(re.escape, sorted(_APPLICANTS, key=len, reverse=True)))
+_REQUIRED_APPLICANT = r"(?:申请|申报)(?:人|主体)(?:须|应当?|必须|需要?|限于?)"
+APPLICANT_TERM = re.compile(
+    rf"仅适用于|{_REQUIRED_APPLICANT}|适用对象[:为是]|^限(?:为|于)?(?:{_SUBJECT})"
+)
+_NOTICE_NUMBER = r"(?:文号:)?[\u3400-\u9fffA-Za-z]{1,16}(?:〔\d{4}〕|\[\d{4}\]|\(\d{4}\))?\d+号"
+_HEADER = re.compile(
+    r"(?:《?[\u3400-\u9fff]{1,64}(?:办法|细则|指南|规定|公告|通知|须知|政策|方案)》?[,;|]?)?"
+    rf"(?:{_NOTICE_NUMBER}[,;|]?)?适用对象[:为是](?P<subject>{_SUBJECT}|不限)(?:[,;|]{_NOTICE_NUMBER})?[,;|]?"
+)
 _ONLY = re.compile(
-    rf"(?:(?:本|该)?(?:补贴|补助))?(?:仅限于?|只限于?|限于?|仅适用于|适用对象[:为]|申请人须为)"
+    rf"(?:(?:本|该)?(?:补贴|补助))?(?:仅限于?|只限于?|限于?|仅适用于|适用对象[:为]|{_REQUIRED_APPLICANT}[为是]?)"
     rf"({_SUBJECT})(?:申请|申领)?"
 )
 _EXCLUDED = re.compile(rf"({_SUBJECT})(?:申请)?(?:{_DENIED}|除外|不适用(?:本补贴|本补助)?)")
@@ -106,9 +115,29 @@ def _in_period(day: date | None, period: re.Match) -> bool:
     return day is not None and start <= day <= end
 
 
-def _check_conditions(plan: Plan, claims: tuple[Claim, ...], rule: re.Match, amount: str | None) -> None:
-    for claim in claims:
-        text = _compact(claim.original_quote).rstrip("。.")
+def _rule_text(plan: Plan, claim: Claim) -> str:
+    text = _compact(claim.original_quote).rstrip("。.")
+    if claim.support != "extractive" or "适用对象" not in text:
+        return text
+    if claim.object:
+        text = text.removeprefix(f"办理事项:{_compact(claim.object)}").lstrip(",;|")
+    if not (header := _HEADER.match(text)):
+        raise CalculationError("UNCOVERED")
+    subject = header["subject"]
+    if subject != "不限" and _applicant(plan) != _APPLICANTS[subject]:
+        raise CalculationError("UNCOVERED")
+    text = text[header.end():]
+    if period := _PERIOD.match(text):
+        if not _in_period(plan.query.as_of or claim.effective_date, period):
+            raise CalculationError("UNCOVERED")
+        text = text[period.end():].lstrip(",;|")
+    if text and not (_SUBSIDY.fullmatch(text) or _DEADLINE.fullmatch(text)):
+        raise CalculationError("UNCOVERED")
+    return text
+
+
+def _check_conditions(plan: Plan, terms: list[tuple[Claim, str]], rule: re.Match, amount: str | None) -> None:
+    for claim, text in terms:
         if claim.support == "extractive" and (_SUBSIDY.fullmatch(text) or _DEADLINE.fullmatch(text)):
             continue
         if claim.attribute == "表头单位" or (claim.support == "table" and claim.attribute == "办理时限"):
@@ -202,10 +231,11 @@ def compute(plan: Plan, claims: tuple[Claim, ...], calendar: Calendar | None) ->
     if subsidy == deadline or plan.query.compare_dates:
         raise CalculationError("UNCOVERED")
     pattern = _SUBSIDY if subsidy else _DEADLINE
+    terms = [(c, text) for c in claims if (text := _rule_text(plan, c))]
     rules = [
         (claim, match)
-        for claim in claims
-        if claim.support == "extractive" and (match := pattern.fullmatch(_compact(claim.original_quote)))
+        for claim, text in terms
+        if claim.support == "extractive" and (match := pattern.fullmatch(text))
     ]
     if not rules:
         raise CalculationError("UNCOVERED")
@@ -213,7 +243,7 @@ def compute(plan: Plan, claims: tuple[Claim, ...], calendar: Calendar | None) ->
         raise CalculationError("CONFLICT")
     source, rule = rules[0]
     amount = _amount(question, rule["base"]) if subsidy else None
-    _check_conditions(plan, claims, rule, amount)
+    _check_conditions(plan, terms, rule, amount)
     if amount is not None:
         trace = _subsidy(amount, rule)
         field = "补贴金额"
