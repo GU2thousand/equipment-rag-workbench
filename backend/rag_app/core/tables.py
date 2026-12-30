@@ -29,6 +29,9 @@ _CHAPTER = re.compile(
 _DECIMAL_SECTION = re.compile(r"^\d+(?:[.．]\d+)+(?=\s+[^\d\s])")
 _ITEM = re.compile(r"^(?:[一二三四五六七八九十]+、|[（(][一二三四五六七八九十]+[）)]|(?:事项|子项)[：:])")
 _NUMBER = re.compile(r"-?\d+(?:\.\d+)?%?")
+_ORDINAL = re.compile(r"^(\()?([0-9]{1,6}|[一二三四五六七八九十]{1,3})([.)、])\s*(?=[^\d\s])")
+_DIGITS = "〇一二三四五六七八九"
+_SERVICE_ACTIONS = frozenset({"新办", "补办", "换办", "续办", "代办", "重办"})
 _COLUMN_SUFFIXES = (
     "名称", "编号", "类别", "类型", "事项", "地区", "人群", "对象", "范围", "条件", "材料", "要求",
     "机构", "部门", "单位", "地点", "地址", "电话", "期限", "时限", "日期", "方式", "标准", "金额",
@@ -49,20 +52,35 @@ def _label(header: str) -> str:
 
 
 def _terms(value: str) -> set[str]:
-    """Compare whole values and overlapping Chinese character pairs."""
     if not value:
         return set()
-    if re.fullmatch(r"[\u4e00-\u9fff]{2}", value):
-        return {value, value[-1]}
     return {value, *re.findall(r"(?=([\u4e00-\u9fff]{2}))", value)}
 
 
 def _matching_columns(left: tuple[str, ...], right: tuple[str, ...]) -> int:
-    return sum(bool(_terms(a) & _terms(b)) for a, b in zip(left, right))
+    return sum(
+        bool(_terms(a) & _terms(b)) or (i == 0 and a in _SERVICE_ACTIONS and b in _SERVICE_ACTIONS)
+        for i, (a, b) in enumerate(zip(left, right))
+    )
+
+
+def _ordinal(cell: str) -> tuple[str, bool, int] | None:
+    match = _ORDINAL.match(cell)
+    if not match or bool(match[1]) != (match[3] == ")"):
+        return None
+    digits = match[2]
+    if digits.isdecimal():
+        return match[3], True, int(digits)
+    tens, marker, ones = digits.partition("十")
+    if len(tens) > 1 or len(ones) > 1 or "十" in ones:
+        return None
+    number = _DIGITS.index(tens)
+    if marker:
+        number = 10 * (number or 1) + _DIGITS.index(ones)
+    return match[3], False, number
 
 
 def _linked_cells(row: tuple[str, ...]) -> bool:
-    """Check whether a term ending one field starts another in the same row."""
     starts = {value[:2] for value in row}
     return any(value[-2:] in starts and value[:2] != value[-2:] for value in row)
 
@@ -145,6 +163,15 @@ class _Table:
         following = tuple(map(_label, rows[1])) if len(rows) > 1 else ()
         if prior == labels or any(_NUMBER.fullmatch(v) for v in (*candidates, *following)):
             return False
+        steps = [prior[0], candidates[0]]
+        if following:
+            steps.append(following[0])
+        if any(re.match(r"\d+\.\d", step) for step in steps):
+            return False
+        start = _ordinal(steps[0])
+        if start:
+            mark, arabic, number = start
+            return all(_ordinal(step) == (mark, arabic, number + i) for i, step in enumerate(steps[1:], 1))
         matches = _matching_columns(prior, candidates)
         if not matches:
             return bool(_matching_columns(prior, following)) and _linked_cells(candidates)

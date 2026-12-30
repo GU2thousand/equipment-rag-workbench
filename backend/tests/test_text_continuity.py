@@ -57,3 +57,42 @@ def test_headerless_text_rows_keep_their_cells_and_locations(prior, following):
     assert len({r.locator.table_id for r in rows}) == 1
     assert all(r.headers == HEADERS and r.footnotes == (NOTE,) for r in rows)
     assert all(r.locator.page_range == (1, 2) for r in rows)
+
+
+@pytest.mark.parametrize(("prior", "second", "last"), [
+    ("（一）设立", "（二）变动", "（三）注销"),
+    ("(9)受理", "(10)初审", "(11)公示"),
+    ("九、初审", "十、终审", "十一、公布"),
+    ("1.预约", "2.递交", "3.受理"),
+])
+def test_renumbered_steps_with_no_shared_content_survive_the_page_break(prior, second, last):
+    data = [(prior, "已成年", "身份证件"), (second, "有效期满", "书面申请"), (last, "办结", "回执")]
+    rows = [b for b in tables(data[0], data[1:]) if b.kind == "table_row"]
+    assert [r.cells for r in rows] == data
+    assert all(r.headers == HEADERS and r.footnotes == (NOTE,) for r in rows)
+    assert [r.locator.page_number for r in rows] == [1, 2, 2]
+    assert len({r.locator.table_id for r in rows}) == 1
+
+
+@pytest.mark.parametrize("columns", [("承办", "户籍", "窗口"), ("开办", "原籍", "专线")])
+def test_unrelated_column_names_do_not_merge_on_final_characters(columns):
+    first = ("新办", "在籍", "户口原件")
+    second = ("区档案馆", "农村居民", "街道一楼")
+    rows = [b for b in tables(first, [columns, second]) if b.kind == "table_row"]
+    assert [r.cells for r in rows] == [first, second]
+    left, right = rows
+    assert left.locator.table_id != right.locator.table_id
+    assert not left.footnotes and right.headers == columns and right.footnotes == (NOTE,)
+
+
+@pytest.mark.parametrize(("prior", "second", "last"), [
+    ("（一）初审", "（三）初审", "（四）初审"),
+    ("(4)登记", "5.登记", "6.登记"),
+    ("十、登记", "十一、登记", "十三、登记"),
+    ("1.5千米", "2.5千米", "3.5千米"),
+])
+def test_discontinuous_or_decimal_prefixes_are_not_ordinal_evidence(prior, second, last):
+    blocks = tables((prior, "已成年", "身份证件"), [(second, "有效期满", "书面申请"), (last, "办结", "回执")])
+    before, after = [b for b in blocks if b.kind == "table_row"]
+    assert before.locator.table_id != after.locator.table_id
+    assert not before.footnotes and after.footnotes == (NOTE,)
